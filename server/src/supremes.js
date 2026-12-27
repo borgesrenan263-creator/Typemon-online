@@ -149,7 +149,34 @@ function tierCatalog() {
   return catalog;
 }
 
+/**
+ * 0.24.0 — variante suprema OFICIAL (encontro rolado pelo servidor).
+ * Espelha a regra do jogo (data.gd supreme_tier_for): SSS+shiny de
+ * qualquer classe é supremo; mítico/galáctico são sempre supremos;
+ * lendário comum não é. A chave é por espécie+classe+tier (não por
+ * rank/shiny soltos), para o limite global não fragmentar por rank.
+ * Devolve null quando o exemplar não é supremo.
+ */
+function officialSupremeVariant(speciesId, className, rank, shiny) {
+  const cls = normalizeClass(className || '');
+  if (!cls || typeof speciesId !== 'string' || !SPECIES_ID_RE.test(speciesId)) return null;
+  const rk = String(rank || '').trim().toUpperCase();
+  const isShiny = shiny === true || shiny === 1;
+  let tier = null;
+  if (rk === 'SSS' && isShiny) tier = `${cls}_sss_shiny`;
+  else if (cls === 'mitico' || cls === 'galactico') tier = cls;
+  if (!tier) return null;
+  const supplyLimit = { galactico_sss_shiny: 3, mitico_sss_shiny: 5,
+    lendario_sss_shiny: 10, galactico: 15, mitico: 25 }[tier];
+  return {
+    species_id: speciesId, class: cls, rank: rk, shiny: isShiny, tier,
+    supply_limit: supplyLimit,
+    variant_key: `${speciesId}:${cls}:${tier}`,
+  };
+}
+
 module.exports = {
+  officialSupremeVariant,
   SUPREME_CLASSES,
   SUPREME_RANKS,
   normalizeClass,

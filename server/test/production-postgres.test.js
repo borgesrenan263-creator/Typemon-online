@@ -42,6 +42,16 @@ test('schema Postgres: sem COLLATE NOCASE, unicidade lower()', () => {
   assert.ok(PG_SCHEMA.includes('idx_users_email ON users (lower(email))'));
   assert.ok(PG_SCHEMA.includes('idx_characters_user_name ON characters (user_id, lower(name))'));
   assert.ok(PG_SCHEMA.includes("server_id      TEXT NOT NULL DEFAULT 'galatico'"));
+  // 0.21.0: tabelas online/economia com paridade SQLite/Postgres.
+  for (const table of ['presence', 'chat_messages', 'chat_blocks', 'chat_reports',
+    'chat_mutes', 'encounters', 'pvp_matches', 'pvp_ratings', 'trades',
+    'market_listings', 'local_imports']) {
+    assert.ok(PG_SCHEMA.includes(`CREATE TABLE IF NOT EXISTS ${table}`), table);
+  }
+  assert.equal(
+    translateSqlForPostgres('UPDATE pvp_ratings SET rating = MAX(100, pvp_ratings.rating + ?)'),
+    'UPDATE pvp_ratings SET rating = GREATEST(100, pvp_ratings.rating + $1)',
+  );
 });
 
 test('parseDatabaseUrl: SSL por sslmode/host, sem vazar senha em erros', () => {

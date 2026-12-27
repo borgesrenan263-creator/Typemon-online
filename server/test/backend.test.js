@@ -66,13 +66,29 @@ async function createCharacter(base, token, name) {
   return res.json.character;
 }
 
+// 0.21.0 anti-forja: crédito só nasce no servidor (admin/recompensa).
+async function grantReward(base, user, character, body) {
+  const created = await req(base, 'POST', '/api/admin/rewards', {
+    admin: ADMIN_TOKEN, body: { user_id: user.id || user.user.id, ...body },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const claimed = await req(base, 'POST', `/api/rewards/${created.json.reward.id}/claim`, {
+    token: user.token, body: { character_id: character.id },
+  });
+  assert.equal(claimed.status, 200, JSON.stringify(claimed.json));
+  return claimed.json;
+}
+
 test('health, headers de segurança e CORS', async () => {
   const ctx = await startApp();
   try {
     const res = await req(ctx.base, 'GET', '/health');
     assert.equal(res.status, 200);
     assert.equal(res.json.status, 'ok');
-    assert.equal(res.json.version, '0.11.0');
+    assert.equal(res.json.version, '0.25.0');
+    assert.equal(res.json.payments_enabled, false);
+    assert.equal(res.json.servers[0].id, 'galatico');
+    assert.equal(res.json.servers[0].status, 'online');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('x-frame-options'), 'DENY');
     assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -284,10 +300,14 @@ test('typemons do personagem com isolamento', async () => {
 
     const created = await req(ctx.base, 'POST', `/api/characters/${character.id}/typemons`, {
       token: ana.token,
-      body: { species_id: 'folhito', nickname: 'Verde', level: 7, shiny: true, data: { hp: 30 } },
+      body: { species_id: 'brotino', nickname: 'Verde', level: 7, shiny: true, rank: 'A', data: { hp: 9999, favorite: true } },
     });
     assert.equal(created.status, 201);
     assert.equal(created.json.typemon.shiny, true);
+    assert.equal(created.json.typemon.rank, 'A');
+    assert.equal(created.json.typemon.verified, false); // reportado, não oficial
+    assert.equal(created.json.typemon.data.hp, undefined); // stats forjados ignorados
+    assert.equal(created.json.typemon.data.favorite, true);
 
     const bad = await req(ctx.base, 'POST', `/api/characters/${character.id}/typemons`, {
       token: ana.token, body: { species_id: 'folhito', level: 101 },
@@ -300,7 +320,7 @@ test('typemons do personagem com isolamento', async () => {
       });
     assert.equal(updated.status, 200);
     assert.equal(updated.json.typemon.level, 8);
-    assert.equal(updated.json.typemon.species_id, 'folhito');
+    assert.equal(updated.json.typemon.species_id, 'brotino');
 
     assert.equal((await req(ctx.base, 'GET', `/api/characters/${character.id}/typemons`,
       { token: bruno.token })).status, 404);
@@ -314,22 +334,19 @@ test('typemons do personagem com isolamento', async () => {
 test('inventário: delta seguro, sem negativo, idempotente e anti-burla', async () => {
   const ctx = await startApp();
   try {
-    const { token } = await registerUser(ctx.base, 'estoque');
+    const user = await registerUser(ctx.base, 'estoque');
+    const { token } = user;
     const character = await createCharacter(ctx.base, token, 'Mochila');
     const url = `/api/characters/${character.id}/inventory/delta`;
 
-    const add = await req(ctx.base, 'POST', url, {
+    // 0.21.0: cliente não credita o próprio inventário.
+    const forge = await req(ctx.base, 'POST', url, {
       token, body: { item_id: 'pocao', delta: 5, idempotency_key: 'compra-0001' },
     });
-    assert.equal(add.status, 200);
-    assert.equal(add.json.quantity, 5);
-
-    const repeat = await req(ctx.base, 'POST', url, {
-      token, body: { item_id: 'pocao', delta: 5, idempotency_key: 'compra-0001' },
-    });
-    assert.equal(repeat.status, 200);
-    assert.equal(repeat.json.quantity, 5);
-    assert.equal(repeat.json.duplicate, true);
+    assert.equal(forge.status, 403);
+    assert.equal(forge.json.error.code, 'inventory_credit_forbidden');
+    await grantReward(ctx.base, user, character,
+      { reward_type: 'item', item_id: 'pocao', quantity: 5 });
 
     const spend = await req(ctx.base, 'POST', url, {
       token, body: { item_id: 'pocao', delta: -2 },
@@ -345,12 +362,8 @@ test('inventário: delta seguro, sem negativo, idempotente e anti-burla', async 
     const cheat = await req(ctx.base, 'POST', url, {
       token, body: { item_id: 'pocao', delta: 999999 },
     });
-    assert.equal(cheat.status, 422);
-    assert.equal(cheat.json.error.code, 'delta_too_large');
-    const flags = ctx.app.db.prepare(
-      "SELECT * FROM flags WHERE flag_type = 'oversized_inventory_delta'",
-    ).all();
-    assert.equal(flags.length, 1);
+    assert.equal(cheat.status, 403);
+    assert.equal(cheat.json.error.code, 'inventory_credit_forbidden');
 
     const inventory = await req(ctx.base, 'GET',
       `/api/characters/${character.id}/inventory`, { token });
@@ -362,23 +375,21 @@ test('inventário: delta seguro, sem negativo, idempotente e anti-burla', async 
 test('carteira: ledger, saldo nunca negativo, idempotência e anti-burla', async () => {
   const ctx = await startApp();
   try {
-    const { token } = await registerUser(ctx.base, 'carteira');
+    const user = await registerUser(ctx.base, 'carteira');
+    const { token } = user;
     const character = await createCharacter(ctx.base, token, 'Rico');
     const url = `/api/characters/${character.id}/wallet/delta`;
 
-    const earn = await req(ctx.base, 'POST', url, {
+    // 0.21.0: cliente nunca credita a própria carteira (anti-forja).
+    const forge = await req(ctx.base, 'POST', url, {
       token, body: { amount: 250, reason: 'quest', idempotency_key: 'missao-0001' },
     });
-    assert.equal(earn.status, 200);
-    assert.equal(earn.json.balance, 250);
-    assert.equal(earn.json.currency, 'prismas');
-
-    const repeat = await req(ctx.base, 'POST', url, {
-      token, body: { amount: 250, reason: 'quest', idempotency_key: 'missao-0001' },
-    });
-    assert.equal(repeat.json.balance, 250);
-    assert.equal(repeat.json.duplicate, true);
-    assert.equal(repeat.json.entry_id, earn.json.entry_id);
+    assert.equal(forge.status, 403);
+    assert.equal(forge.json.error.code, 'wallet_credit_forbidden');
+    await grantReward(ctx.base, user, character,
+      { reward_type: 'currency', amount: 250, reason: 'quest' });
+    const seeded = await req(ctx.base, 'GET', `/api/characters/${character.id}/wallet`, { token });
+    assert.equal(seeded.json.balances.prismas, 250);
 
     const spend = await req(ctx.base, 'POST', url, {
       token, body: { amount: -100, reason: 'shop' },
@@ -394,8 +405,12 @@ test('carteira: ledger, saldo nunca negativo, idempotência e anti-burla', async
     const cheat = await req(ctx.base, 'POST', url, {
       token, body: { amount: 99999999, reason: 'gameplay' },
     });
-    assert.equal(cheat.status, 422);
-    assert.equal(cheat.json.error.code, 'delta_too_large');
+    assert.equal(cheat.status, 403);
+    assert.equal(cheat.json.error.code, 'wallet_credit_forbidden');
+    const creditFlags = ctx.app.db.prepare(
+      "SELECT * FROM flags WHERE flag_type = 'wallet_credit_attempt'",
+    ).all();
+    assert.ok(creditFlags.length >= 2);
 
     const wallet = await req(ctx.base, 'GET', `/api/characters/${character.id}/wallet`,
       { token });
@@ -566,9 +581,7 @@ test('persistência: reiniciar com o mesmo banco mantém conta, personagem e sal
     const first = await startApp({ databasePath });
     const user = await registerUser(first.base, 'persistente');
     const character = await createCharacter(first.base, user.token, 'Duradouro');
-    await req(first.base, 'POST', `/api/characters/${character.id}/wallet/delta`, {
-      token: user.token, body: { amount: 777, reason: 'quest' },
-    });
+    await grantReward(first.base, user, character, { reward_type: 'currency', amount: 777 });
     await first.app.close();
 
     const second = await startApp({ databasePath });

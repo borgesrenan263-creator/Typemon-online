@@ -19,3 +19,12 @@ server/node_modules/
 # Logs e temporários
 *.log
 .DS_Store
+
+# Builds e artefactos locais (não fazem parte do deploy)
+build/
+*.apk
+*.aab
+*.zip
+.godot/
+__pycache__/
+coverage/

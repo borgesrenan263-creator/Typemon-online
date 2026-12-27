@@ -5,7 +5,8 @@ online sem gastar dinheiro, usando:
 
 - **Render Free** — corre o servidor Node.js (`server/`), com HTTPS incluído.
 - **Neon Free** — banco de dados Postgres persistente, onde ficam contas,
-  personagens, inventário, carteira, supremos, leilões e VIP/Fundador.
+  personagens, inventário, carteira, supremos, leilões, VIP/Fundador e, desde
+  a 0.21.0, presença, chat moderado, PvP, trocas e Market entre jogadores.
 
 > **Porquê dois serviços?** No plano grátis do Render o disco é temporário
 > (filesystem efémero): tudo o que o servidor guardar em ficheiros locais —
@@ -108,7 +109,7 @@ incluído já exclui segredos, bancos locais e dependências. Branch: `main`.
 3. Deve responder JSON parecido com:
 
    ```json
-   {"status":"ok","version":"0.11.0","server_id":"galatico","server_name":"Galático","database":"postgres", ...}
+   {"status":"ok","version":"0.21.0","server_id":"galatico","server_name":"Galático","database":"postgres", ...}
    ```
 
    `"database":"postgres"` confirma que está ligado ao Neon. Se o serviço
@@ -135,7 +136,12 @@ mostram a `DATABASE_URL` nem senhas — só o tipo de banco.
 3. Cria conta / faz login e cria um personagem no **Galático**. Fecha e
    reabre o jogo: a conta e o personagem têm de continuar lá (estão no
    Neon, não no telemóvel nem no disco do Render).
-4. Avisa os jogadores do cold start: se ninguém jogar durante ~15 minutos,
+4. Testa o online no jogo: Menu → Social → **Online Galático** deve mostrar
+   "● online" com latência, a tua presença, chat, PvP, trocas e Market.
+   Na primeira vez, usa **Importar save local** (uma vez, com tetos) se
+   quiseres trazer o progresso deste aparelho. Sem URL colada, o jogo fica
+   em modo local honesto — nunca mostra jogadores fictícios.
+5. Avisa os jogadores do cold start: se ninguém jogar durante ~15 minutos,
    o primeiro login pode demorar ~1 minuto. Tentar outra vez também ajuda
    (o segundo pedido já encontra o servidor acordado).
 

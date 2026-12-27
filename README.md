@@ -1,20 +1,122 @@
-# Typemon Online — backend (servidor Galático)
+# Typemon Online
 
-Backend Node.js do Typemon Online: contas, personagens, inventário, carteira
-de Prismas virtuais, Supremos limitados, leilão com escrow, entitlements
-VIP/Fundador em pré-lançamento (pagamentos reais desativados).
+![Capa do Typemon Online](assets/capa.png)
 
-- Deploy gratuito no Render: ver `docs/hospedagem-render.md`.
-- Blueprint: `render.yaml` na raiz (Web Service Node Free, `rootDir: server`,
-  healthcheck `/health`).
-- Produção exige Postgres persistente via `DATABASE_URL` (ex.: Neon Free);
-  sem ela, em produção o servidor recusa arrancar. Local/dev usa SQLite.
-- Sem segredos neste repositório: `DATABASE_URL` e `ADMIN_TOKEN` vivem só no
-  painel do Render.
+**RPG de coleção original em português** — explora Neo Brisa Serena e 6
+biomas vivos, captura e evolui **180 espécies** em 60 famílias, vence
+ginásios e a Torre Prisma, e joga online no servidor **Galático**.
+
+🌌 **Backend oficial LIVE:** https://typemon-online-server.onrender.com
+(`GET /health` · `GET /api/status` após a atualização 0.25.0)
+
+> **Sem dinheiro real.** Prismas são moeda virtual do jogo; compras,
+> vendas e pagamentos reais estão desativados. Arte, código, nomes e
+> textos são 100% originais.
+
+## O jogo
+
+| Cidade e biomas | Batalha e captura |
+|---|---|
+| ![Cidade](assets/screenshots/cidade.png) | ![Batalha](assets/screenshots/batalha.png) |
+| **Typelog — 180 espécies** | **Objetivos sem FOMO** |
+| ![Typelog](assets/screenshots/typelog.png) | ![Objetivos](assets/screenshots/objetivos.png) |
+
+- **180 espécies / 60 famílias** com arte pintada própria, shiny,
+  animação, ranks D–SSS, naturezas, habilidades e ultimates.
+- **Mundo vivo:** cidade habitada + Floresta, Praia, Céu, Vulcão,
+  Caverna e Neve, com POIs, segredos, clima, dia/noite e NPCs.
+- **Progressão:** história com 6 ginásios e Campeã Prisma, missões
+  diárias/semanais, Temporada Prisma mensal, Torre de 20 andares,
+  objetivos semanais, conquistas e coleções — **retenção sem FOMO**
+  (recompensas completas são entregues automaticamente na virada).
+- **Online Galático:** contas, presença, chat moderado, PvP amigável,
+  trocas com dupla confirmação, Market e leilão entre jogadores com
+  escrow, Supremos de edição limitada com serial global e **captura
+  oficial anti-forja** (o servidor rola encontro e cada tentativa).
+- **Acessível e uma-mão:** menu pelo polegar, daltonismo com padrões,
+  alto contraste, texto escalável, legendas de sons, reduzir
+  efeitos/flashes, tutorial guiado pulável e ajuda contextual.
+- **Clientes:** APK Android e build web (Godot 4) com fallback local
+  honesto sem rede — o servidor oficial já vem pré-preenchido no login.
+
+![Login Galático](assets/screenshots/login-galatico.png)
+
+## Arquitetura
+
+```
+Cliente Godot 4 (APK Android + Web)
+        │  HTTPS · JSON · token de sessão
+        ▼
+Backend Node.js (este repositório: server/)
+  contas · personagens · encontros/captura oficial · carteira ledger
+  presença/chat/PvP/trocas · Market/leilão escrow · Supremos
+  status/métricas/manutenção · webhook TopIdle (voto → bónus virtual)
+        │
+        ▼
+Postgres (Neon) em produção · SQLite em dev/testes
+```
+
+- `server/` — API autoritativa (`pg` é a única dependência). O cliente
+  nunca credita moeda nem forja espécies: catálogo oficial, ledger,
+  idempotência e rate limits no servidor.
+- `site/` — página oficial estática (landing, privacidade/termos,
+  estado ao vivo via `/api/status`), sem rastreio nem cookies.
+- `render.yaml` — Blueprint Render: Web Service Node + Static Site.
+- `docs/` — guias de hospedagem, lançamento, beta/RGPD e TopIdle.
+- `assets/` — capa, ícone e screenshots para a página do repositório.
+
+## Como rodar (local)
 
 ```sh
 cd server
 npm ci
-npm test
-npm start   # local: http://127.0.0.1:8787
+npm test          # suite completa (SQLite temporário)
+npm start         # http://127.0.0.1:8787  (GET /health)
 ```
+
+Variáveis de exemplo em `server/.env.example`. **Nunca** commitar
+segredos: `DATABASE_URL`, `ADMIN_TOKEN` e segredos de webhook vivem
+só no painel do provedor.
+
+## Deploy (Render + Neon)
+
+1. Criar projeto Postgres grátis no **Neon** (Europa) e copiar a
+   connection string com `?sslmode=require`.
+2. No **Render**, criar Blueprint a partir do `render.yaml` deste
+   repositório (backend Node Free + site estático Free).
+3. Preencher no painel: `DATABASE_URL` (Neon) e guardar o
+   `ADMIN_TOKEN` gerado num gestor de senhas. `PUBLIC_SITE_URL` e
+   `ALLOWED_ORIGINS` quando o endereço oficial do site existir.
+4. Confirmar `GET /health` → `version: 0.25.0`,
+   `payments_enabled: false`, `database: postgres`.
+5. Pushes para `main` redeployam automaticamente no Render.
+
+Guia completo e runbook: `docs/hospedagem-render.md` e
+`docs/lancamento-online-0.24.md`. Checklist TopIdle:
+`docs/topidle-0.25/checklist-lancamento.md`.
+
+> O plano grátis do Render dorme após ~15 min sem uso; o primeiro
+> pedido pode demorar ~1 min a acordar o serviço.
+
+## Roadmap
+
+- ✅ Mundo vivo, história, batalha/caça, arte premium das 180 espécies
+- ✅ Backend/online autoritativo, economia segura, beta/RGPD
+- ✅ Temporada Prisma, clã/ranked locais, captura oficial, site oficial
+- ✅ **0.25.0** — polimento de lançamento, retenção sem FOMO,
+  tutorial/ajuda, servidor Galático oficial LIVE
+- ⏳ Atualização do pacote no Render (este push) → validação 2 aparelhos
+- ⏳ Cadastro TopIdle + recompensa por voto (webhook já pronto)
+- ⏳ Guildas/ranked online reais, novas famílias/biomas sazonais
+- ⏳ Play Store (conta de desenvolvedor e keystore de release do autor)
+
+Histórico por versão: [CHANGELOG.md](CHANGELOG.md).
+
+## Licença e avisos
+
+Código, arte, nomes e textos **originais**, © o autor. Todos os
+direitos reservados — ver [LICENSE](LICENSE). Este repositório é
+público para transparência e deploy; não é uma licença de reutilização
+comercial da marca/arte. Sem afiliação com qualquer outra franquia de
+coleção de monstros. Prismas são virtuais e sem valor monetário;
+nenhuma compra/venda com dinheiro real está ativa.

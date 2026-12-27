@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typemon Online — captura, batalha e coleciona 180 Typemon</title>
+<meta name="description" content="Typemon Online é um RPG de coleção original e gratuito: 180 espécies, 6 biomas, batalhas com ultimates, Supremos de edição limitada, leilão e servidor Galático. Sem dinheiro real — Prismas são virtuais.">
+<meta name="theme-color" content="#071224">
+<!-- SEO/social: imagens relativas; depois do deploy, trocar og:url e
+     og:image para URLs absolutos do domínio oficial (ver README do site). -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Typemon Online">
+<meta property="og:title" content="Typemon Online — captura, batalha e coleciona">
+<meta property="og:description" content="180 espécies originais, 6 biomas, Supremos limitados e servidor Galático. Gratuito, sem dinheiro real.">
+<meta property="og:image" content="assets/og-capa.jpg">
+<meta property="og:image:width" content="1024">
+<meta property="og:image:height" content="500">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Typemon Online — captura, batalha e coleciona">
+<meta name="twitter:description" content="180 espécies originais, 6 biomas, Supremos limitados e servidor Galático. Gratuito, sem dinheiro real.">
+<meta name="twitter:image" content="assets/og-capa.jpg">
+<link rel="icon" href="assets/icon-512.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/icon-512.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="styles.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "VideoGame",
+  "name": "Typemon Online",
+  "inLanguage": "pt",
+  "genre": ["RPG", "Coleção de criaturas"],
+  "gamePlatform": ["Web browser", "Android"],
+  "playMode": ["SinglePlayer", "MultiPlayer"],
+  "description": "RPG de coleção original e gratuito com 180 espécies, 6 biomas, batalhas, Supremos de edição limitada e servidor Galático. Sem dinheiro real.",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#conteudo">Saltar para o conteúdo</a>
+<div class="wrap">
+  <header class="site">
+    <img src="assets/icon-512.png" alt="" width="52" height="52">
+    <span class="brand">Typemon Online</span>
+    <nav aria-label="Principal">
+      <a href="#jogo">O jogo</a>
+      <a href="#capturas">Capturas</a>
+      <a href="#como-jogar">Como jogar</a>
+      <a href="#estado">Estado</a>
+    </nav>
+  </header>
+
+  <main id="conteudo">
+    <div class="hero">
+      <h1>Captura. Batalha. <span class="prisma">Coleciona o prisma.</span></h1>
+      <p class="lead">Um RPG de coleção original e gratuito: <strong>180 espécies</strong> em
+        <strong>6 biomas</strong>, batalhas com ultimates, Supremos de edição limitada,
+        leilão entre jogadores e o servidor <strong>Galático</strong> — no navegador e no Android.
+        Sem dinheiro real: os Prismas são virtuais.</p>
+      <img class="capa" src="assets/og-capa.jpg" width="1024" height="500"
+           alt="Arte oficial do Typemon Online: criaturas prisma originais sobre a cidade Neo Brisa Serena">
+      <div class="cta">
+        <a class="btn primary" id="btn-jogar" href="#estado">▶ Jogar no navegador</a>
+        <a class="btn ghost" id="btn-apk" href="#estado">⬇ APK Android</a>
+        <a class="btn ghost" id="btn-votar" href="#estado">🗳 Votar no TopIdle</a>
+      </div>
+      <p class="note">Votar é um bónus com recompensa virtual — nunca é preciso votar para jogar.</p>
+      <p class="status" id="server-status" role="status">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="server-status-text">A verificar o servidor Galático…</span>
+      </p>
+    </div>
+
+    <section id="jogo" aria-labelledby="jogo-t">
+      <h2 id="jogo-t">O jogo</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>🌿 180 espécies, 6 biomas</h3>
+          <p>Floresta, praia, caverna, vulcão, neve e céu — cada bioma com o seu
+             terreno de caça, clima, iscas de tipo e famílias próprias no Typelog.</p>
+        </article>
+        <article class="card">
+          <h3>⚔ Batalhas com alma</h3>
+          <p>11 tipos, status, 13 combos nomeados, itens de batalha, ultimates por
+             tipo e uma Torre Prisma de 20 andares. Caça automática segura, com as
+             tuas regras.</p>
+        </article>
+        <article class="card">
+          <h3>🌌 Supremos limitados</h3>
+          <p>Míticos e Galácticos nascem Supremos com série numerada global —
+             quando esgota, esgota. Online, o serial é reclamado pelo servidor
+             no momento da captura.</p>
+        </article>
+        <article class="card">
+          <h3>● Captura oficial anti-forja</h3>
+          <p>No servidor Galático, espécie, rank, shiny e cada tentativa de
+             Catchboll são rolados pelo servidor. Capturado entra verificado
+             para Market, trocas e leilão.</p>
+        </article>
+        <article class="card">
+          <h3>🏙 Mundo vivo + história</h3>
+          <p>Neo Brisa Serena habitada, 6 ginásios, rival, Campeã Prisma, missões
+             diárias/semanais, Temporada Prisma mensal, objetivos semanais, conquistas e tutorial guiado — tudo sem FOMO.</p>
+        </article>
+        <article class="card">
+          <h3>👥 Online Galático</h3>
+          <p>Presença, chat moderado, PvP amigável, trocas com dupla confirmação
+             e Market entre jogadores com taxa em Prismas virtuais.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="capturas" aria-labelledby="capturas-t">
+      <h2 id="capturas-t">Capturas do jogo</h2>
+      <div class="shots">
+        <figure>
+          <img src="assets/shot-cidade.jpg" width="1040" height="585" loading="lazy"
+               alt="Cidade Neo Brisa Serena com NPCs, mercado e parceiro Typemon a seguir o jogador">
+          <figcaption>Neo Brisa Serena — cidade habitada e serviços.</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/shot-batalha.jpg" width="1040" height="585" loading="lazy"
+               alt="Batalha Typemon com cards de HP, golpes e arena do bioma">
+          <figcaption>Batalha com tipos, status, combos e ultimates.</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/shot-supremos.jpg" width="1040" height="585" loading="lazy"
+               alt="Registo de Supremos de edição limitada com séries numeradas">
+          <figcaption>Supremos — edições limitadas com série global.</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/shot-temporada.jpg" width="1040" height="480" loading="lazy"
+               alt="Temporada Prisma com missões mensais sem FOMO">
+          <figcaption>Temporada Prisma — missões sem pressa, sem FOMO.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="como-jogar" aria-labelledby="como-t">
+      <h2 id="como-t">Como jogar</h2>
+      <ol class="steps">
+        <li><strong>Entra no jogo</strong> no navegador ou no APK e cria o teu personagem.
+            Sem servidor, jogas local neste aparelho; com conta Galático, o progresso
+            online fica verificado.</li>
+        <li><strong>Explora e caça</strong> nos terrenos de cada bioma. Enfraquece o
+            Typemon selvagem e lança a Catchboll — shiny, rank alto e Supremos pedem calma.</li>
+        <li><strong>Cresce</strong> com ginásios, Torre Prisma, missões e a Temporada.
+            Evolui a equipa, regista as 180 espécies no Typelog e desafia a Campeã.</li>
+        <li><strong>Partilha</strong> no Galático: chat, PvP amigável, trocas e leilão —
+            só com Typemon verificados, sempre em Prismas virtuais.</li>
+      </ol>
+    </section>
+
+    <section id="estado" aria-labelledby="estado-t">
+      <h2 id="estado-t">Estado do lançamento</h2>
+      <div class="card">
+        <p>O jogo está <strong>pronto para lançar online</strong> (versão 0.25.0): backend
+           Galático, captura oficial, página oficial e kit TopIdle preparados.
+           Os botões acima ligam-se quando o endereço oficial for publicado —
+           até lá, nenhum link é inventado e nada é cobrado. Prismas são
+           virtuais e a compra com dinheiro real está desativada.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site">
+    <nav aria-label="Rodapé">
+      <a href="privacidade.html">Privacidade</a>
+      <a href="termos.html">Termos</a>
+      <a href="#jogo">O jogo</a>
+      <a href="#estado">Estado</a>
+    </nav>
+    <p>Typemon Online — arte, código e textos originais. Jogo gratuito em
+       pré-lançamento; VIP/Fundador sem pagamentos reais nesta fase.</p>
+  </footer>
+</div>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

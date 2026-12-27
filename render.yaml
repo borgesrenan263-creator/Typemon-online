@@ -1,8 +1,9 @@
-# Blueprint do Render — Typemon Online (backend)
-# Guia completo em português: docs/hospedagem-render.md
+# Blueprint do Render — Typemon Online 0.25.0 (backend + página oficial)
+# Guia completo em português: docs/lancamento-online-0.24.md
 #
 # Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
 # Render no momento do deploy (sync: false) e ficam só no painel do Render.
+# Nada aqui foi publicado pelo Jarvis: contas/deploy são do Renan.
 services:
   - type: web
     name: typemon-online-server
@@ -25,9 +26,36 @@ services:
       # valor forte; copie-o do painel para uso próprio e não o partilhe.
       - key: ADMIN_TOKEN
         generateValue: true
-      # Opcional: origens web permitidas, separadas por vírgulas.
-      # Vazio = aberto ('*'), ok para a app móvel (auth por Bearer token).
+      # Origens web permitidas, separadas por vírgulas. Depois do deploy
+      # do site/web, definir a origem oficial (ex.: https://<dominio>).
+      # Vazio = aberto ('*'), ok para a app móvel (auth por Bearer).
       - key: ALLOWED_ORIGINS
         sync: false
       - key: TYPEMON_SERVER_NAME
         value: Galático
+      # URL pública oficial (página do jogo), só depois de existir.
+      # Aparece em GET /api/status; vazia = não anunciada.
+      - key: PUBLIC_SITE_URL
+        sync: false
+      # Manutenção: "true" pausa mutações de jogadores (health/status/
+      # admin continuam). Usar em incidentes/migrações; voltar a "false".
+      - key: MAINTENANCE_MODE
+        value: "false"
+      # TopIdle (opcional até ao cadastro): segredo do webhook de
+      # recompensa por voto, copiado do painel TopIdle. Sem ele a rota
+      # /api/webhooks/topidle responde 503 e nada é creditado.
+      - key: TOPIDLE_WEBHOOK_SECRET
+        sync: false
+      # Id do jogo no TopIdle (depois do cadastro). Vazio = aceita
+      # qualquer gameId assinado; preenchido = recusa outros jogos.
+      - key: TOPIDLE_GAME_ID
+        sync: false
+  # Página oficial estática (site/): landing + privacidade/termos.
+  # Depois do deploy, preencher site/config.js (gameUrl/apiUrl/
+  # topidleGameId) e os URLs absolutos de SEO — ver site/README.md.
+  - type: web
+    name: typemon-online-site
+    runtime: static
+    plan: free
+    buildCommand: ""
+    staticPublishPath: site

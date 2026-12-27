@@ -419,6 +419,191 @@ CREATE INDEX IF NOT EXISTS idx_entitlement_grants_user
   ON entitlement_grants (user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entitlement_grants_external_ref
   ON entitlement_grants (external_ref) WHERE external_ref IS NOT NULL;
+
+-- ===== 0.21.0: online real + economia segura (Fases 5/6 executáveis) =====
+-- Presença efémera (heartbeat), chat moderado, PvP amigável autoritativo,
+-- trocas com dupla confirmação, Market preço fixo com escrow, encontros
+-- oficiais anti-forja e importação única do save local. Prismas virtuais.
+CREATE TABLE IF NOT EXISTS presence (
+  character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  server_id    TEXT NOT NULL DEFAULT 'galatico',
+  location     TEXT NOT NULL DEFAULT 'cidade',
+  status       TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online','busy','away')),
+  last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_presence_seen ON presence (server_id, last_seen_at);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id           TEXT PRIMARY KEY,
+  channel      TEXT NOT NULL DEFAULT 'galatico',
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  body         TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible','deleted')),
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_channel_created ON chat_messages (channel, created_at, id);
+
+CREATE TABLE IF NOT EXISTS chat_blocks (
+  blocker_user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  blocked_user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (blocker_user_id, blocked_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_reports (
+  id           TEXT PRIMARY KEY,
+  reporter_user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  message_id   TEXT NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE,
+  reason       TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+  created_at   TEXT NOT NULL,
+  UNIQUE (reporter_user_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_mutes (
+  user_id    TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  reason     TEXT NOT NULL DEFAULT '',
+  expires_at TEXT,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT 'admin'
+);
+
+-- Encontro rolado pelo servidor: espécie/rank/shiny/nivel nascem aqui;
+-- a captura consome o encontro uma única vez e cria Typemon verificado.
+CREATE TABLE IF NOT EXISTS encounters (
+  id           TEXT PRIMARY KEY,
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  biome        TEXT NOT NULL,
+  species_id   TEXT NOT NULL,
+  rank         TEXT NOT NULL,
+  shiny        INTEGER NOT NULL DEFAULT 0 CHECK (shiny IN (0,1)),
+  level        INTEGER NOT NULL CHECK (level >= 1 AND level <= 100),
+  status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','captured','fled','expired')),
+  typemon_id   TEXT,
+  expires_at   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  source       TEXT NOT NULL DEFAULT 'manual',
+  last_attempt_key TEXT,
+  last_attempt_json TEXT,
+  resolved_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_encounters_character ON encounters (character_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS pvp_matches (
+  id                TEXT PRIMARY KEY,
+  challenger_user_id TEXT NOT NULL REFERENCES users (id),
+  challenger_character_id TEXT NOT NULL REFERENCES characters (id),
+  opponent_user_id  TEXT NOT NULL REFERENCES users (id),
+  opponent_character_id TEXT NOT NULL REFERENCES characters (id),
+  status            TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','declined','cancelled','resolved','expired')),
+  winner_character_id TEXT REFERENCES characters (id),
+  seed              TEXT,
+  log_json          TEXT NOT NULL DEFAULT '[]',
+  idempotency_key   TEXT,
+  expires_at        TEXT NOT NULL,
+  resolved_at       TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pvp_opponent ON pvp_matches (opponent_user_id, status);
+CREATE INDEX IF NOT EXISTS idx_pvp_challenger ON pvp_matches (challenger_user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pvp_idempotency
+  ON pvp_matches (challenger_character_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pvp_ratings (
+  character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
+  rating       INTEGER NOT NULL DEFAULT 1000,
+  wins         INTEGER NOT NULL DEFAULT 0,
+  losses       INTEGER NOT NULL DEFAULT 0,
+  updated_at   TEXT NOT NULL
+);
+
+-- Troca: proposta -> aceite do alvo -> confirmação dos DOIS -> execução
+-- atómica. Prismas entram em escrow na confirmação de cada lado.
+CREATE TABLE IF NOT EXISTS trades (
+  id                TEXT PRIMARY KEY,
+  initiator_user_id TEXT NOT NULL REFERENCES users (id),
+  initiator_character_id TEXT NOT NULL REFERENCES characters (id),
+  target_user_id    TEXT NOT NULL REFERENCES users (id),
+  target_character_id TEXT NOT NULL REFERENCES characters (id),
+  offer_typemon_id  TEXT REFERENCES typemon_instances (id),
+  offer_prismas     INTEGER NOT NULL DEFAULT 0 CHECK (offer_prismas >= 0),
+  request_typemon_id TEXT REFERENCES typemon_instances (id),
+  request_prismas   INTEGER NOT NULL DEFAULT 0 CHECK (request_prismas >= 0),
+  status            TEXT NOT NULL DEFAULT 'proposed'
+                    CHECK (status IN ('proposed','accepted','completed','declined','cancelled','expired')),
+  initiator_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (initiator_confirmed IN (0,1)),
+  target_confirmed    INTEGER NOT NULL DEFAULT 0 CHECK (target_confirmed IN (0,1)),
+  initiator_escrow  INTEGER NOT NULL DEFAULT 0 CHECK (initiator_escrow >= 0),
+  target_escrow     INTEGER NOT NULL DEFAULT 0 CHECK (target_escrow >= 0),
+  idempotency_key   TEXT,
+  expires_at        TEXT NOT NULL,
+  completed_at      TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trades_target ON trades (target_user_id, status);
+CREATE INDEX IF NOT EXISTS idx_trades_initiator ON trades (initiator_user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_idempotency
+  ON trades (initiator_character_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS market_listings (
+  id                TEXT PRIMARY KEY,
+  seller_user_id    TEXT NOT NULL REFERENCES users (id),
+  seller_character_id TEXT NOT NULL REFERENCES characters (id),
+  asset_type        TEXT NOT NULL CHECK (asset_type IN ('typemon','item')),
+  typemon_id        TEXT REFERENCES typemon_instances (id),
+  item_id           TEXT,
+  quantity          INTEGER CHECK (quantity IS NULL OR quantity > 0),
+  snapshot_json     TEXT NOT NULL DEFAULT '{}',
+  price             INTEGER NOT NULL CHECK (price > 0),
+  status            TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active','sold','cancelled','expired')),
+  buyer_user_id     TEXT REFERENCES users (id),
+  buyer_character_id TEXT REFERENCES characters (id),
+  fee_amount        INTEGER,
+  seller_proceeds   INTEGER,
+  idempotency_key   TEXT,
+  buy_idempotency_key TEXT,
+  expires_at        TEXT NOT NULL,
+  sold_at           TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_market_status ON market_listings (status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_market_active_typemon
+  ON market_listings (typemon_id) WHERE status = 'active' AND typemon_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_market_idempotency
+  ON market_listings (seller_character_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- Importação do save local: uma vez por personagem, com tetos e auditoria.
+-- 0.23.0 TopIdle: um registo por eventId pago (idempotência do webhook).
+-- Só se grava quando o prêmio sai; jogador não encontrado não grava, para
+-- o reenvio corrigido com o mesmo eventId ainda poder pagar (docs TopIdle).
+CREATE TABLE IF NOT EXISTS topidle_vote_events (
+  event_id       TEXT PRIMARY KEY,
+  game_id        TEXT,
+  user_id        TEXT REFERENCES users (id) ON DELETE SET NULL,
+  character_id   TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  identifier_hash TEXT,
+  voted_at       TEXT,
+  next_vote_at   TEXT,
+  reward_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topidle_user ON topidle_vote_events (user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS local_imports (
+  character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL
+);
 `;
 
 // Schema Postgres: mesmo desenho, sem COLLATE NOCASE (não existe no PG) e
@@ -441,6 +626,7 @@ function translateSqlForPostgres(sql) {
     ignore = true;
   }
   out = out.replace(/\bLIKE\b/g, 'ILIKE');
+  out = out.replace(/MAX\(100,/g, 'GREATEST(100,'); // rating PvP (escalar)
   let n = 0;
   out = out.replace(/\?/g, () => `$${++n}`);
   if (ignore) out = `${out.trimEnd()} ON CONFLICT DO NOTHING`;
@@ -509,6 +695,23 @@ class SqliteDb {
     if (!characterCols.some((c) => c.name === 'server_id')) {
       this.raw.exec("ALTER TABLE characters ADD COLUMN server_id TEXT NOT NULL DEFAULT 'galatico'");
     }
+
+    // 0.21.0: colunas aditivas (bancos 0.8–0.11 existentes).
+    const addCol = (table, col, ddl) => {
+      const cols = this.raw.prepare(`PRAGMA table_info(${table})`).all();
+      if (!cols.some((c) => c.name === col)) this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+    };
+    addCol('typemon_instances', 'rank', "rank TEXT NOT NULL DEFAULT 'B'");
+    addCol('typemon_instances', 'origin', "origin TEXT NOT NULL DEFAULT 'client_reported'");
+    addCol('typemon_instances', 'verified', 'verified INTEGER NOT NULL DEFAULT 0');
+    addCol('treasury_ledger', 'listing_id', 'listing_id TEXT');
+    addCol('auctions', 'extensions', 'extensions INTEGER NOT NULL DEFAULT 0');
+    // 0.24.0: tentativas de captura oficiais idempotentes.
+    addCol('encounters', 'attempts', 'attempts INTEGER NOT NULL DEFAULT 0');
+    addCol('encounters', 'source', "source TEXT NOT NULL DEFAULT 'manual'");
+    addCol('encounters', 'last_attempt_key', 'last_attempt_key TEXT');
+    addCol('encounters', 'last_attempt_json', 'last_attempt_json TEXT');
+    addCol('encounters', 'resolved_at', 'resolved_at TEXT');
     this.raw.exec("UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''");
   }
 
@@ -578,6 +781,18 @@ class PostgresDb {
         await this.pool.query(
           "ALTER TABLE characters ADD COLUMN IF NOT EXISTS server_id TEXT NOT NULL DEFAULT 'galatico'",
         );
+
+        // 0.21.0: colunas aditivas com paridade SQLite.
+        await this.pool.query("ALTER TABLE typemon_instances ADD COLUMN IF NOT EXISTS rank TEXT NOT NULL DEFAULT 'B'");
+        await this.pool.query("ALTER TABLE typemon_instances ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'client_reported'");
+        await this.pool.query('ALTER TABLE typemon_instances ADD COLUMN IF NOT EXISTS verified INTEGER NOT NULL DEFAULT 0');
+        await this.pool.query('ALTER TABLE treasury_ledger ADD COLUMN IF NOT EXISTS listing_id TEXT');
+        await this.pool.query('ALTER TABLE auctions ADD COLUMN IF NOT EXISTS extensions INTEGER NOT NULL DEFAULT 0');
+        await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0');
+        await this.pool.query("ALTER TABLE encounters ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'");
+        await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS last_attempt_key TEXT');
+        await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS last_attempt_json TEXT');
+        await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS resolved_at TEXT');
         await this.pool.query(
           "UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''",
         );

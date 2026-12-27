@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.11.0
+# Typemon Online — Backend 0.25.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -6,8 +6,25 @@ inventário, carteira (livro-razão), prêmios, banimentos, flags anti-burla,
 auditoria, **registo atómico de supremos limitados** e **leilão de
 compra/venda com escrow** (0.9.0, só Prismas virtuais — sem dinheiro real) e
 **entitlements VIP / Pacote Fundador** (0.11.0, estrutura preparatória com
-**pagamentos reais desativados** — sem Pix, checkout nem webhook processado).
-Detalhe da 0.9.0 em `docs/supremos-leilao-backend-0.9.md`.
+**pagamentos reais desativados** — sem Pix, checkout nem webhook processado) e,
+na **0.21.0**, online real + economia segura: catálogo oficial anti-forja
+(180 espécies), encontros rolados pelo servidor (Typemon verificados),
+carteira/inventário só com débito do cliente, importação única do save local
+com tetos, presença Galático, chat moderado, PvP amigável autoritativo,
+trocas com dupla confirmação e escrow, Market preço fixo com taxa 5%,
+leilão com anti-snipe e notificações gerais. Detalhe em
+`docs/backend-online-0.21.md`. Na **0.23.0**, recompensa por voto
+TopIdle preparada (`POST /api/webhooks/topidle`, webhook assinado
+HMAC-SHA256, `eventId` idempotente, prêmio virtual de 5 Prismas +
+1× Isca Prisma; sem segredo configurado responde 503) — kit/checklist
+em `docs/topidle-0.23/`, conforme https://topidle.com/integracao.html.
+Na **0.24.0** (lançamento online pronto): a captura no mundo liga ao
+encontro oficial — o servidor rola espécie/rank/shiny **e cada tentativa
+de Catchboll** (idempotente, máx. 20/encontro), Supremo com serial
+atómico na captura, fallback local honesto no cliente, `GET /api/status`
+público, `GET /api/admin/metrics` só admin, `MAINTENANCE_MODE`,
+headers/rate-limit reforçados e página oficial estática em `site/`.
+Guia/runbook: `docs/lancamento-online-0.24.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.
@@ -297,6 +314,26 @@ tempo constante). Sem a variável definida, respondem 503.
 | POST | `/api/admin/rewards` | `{user_id, reward_type: "currency"\|"item", amount/item_id+quantity, reason?, idempotency_key?}`. |
 | GET | `/api/admin/audit?limit=&action=` | Eventos de auditoria. |
 
+### Online/economia 0.21.0 (todos com Bearer, exceto health/servers)
+
+| Rota | Descrição |
+|---|---|
+| `GET /health`, `GET /api/servers` | Versão, Galático online real, planetas em breve sem população fictícia, `payments_enabled:false`. |
+| `POST /api/presence/heartbeat`, `GET /api/presence` | Presença TTL 90s, localização grosseira validada. |
+| `POST/GET /api/chat/messages`, `POST .../:id/report`, `POST /api/chat/block|unblock` | Chat moderado: links fora, palavrões mascarados, anti-spam, denúncia/bloqueio. |
+| `POST /api/characters/:id/encounters`, `POST .../encounters/:id/resolve` | Encontro rolado pelo servidor; captura cria Typemon verificado (uma vez). |
+| `POST /api/characters/:id/import-local` | Importação única do save local com tetos e idempotência. |
+| `GET/POST /api/market/listings`, `POST .../:id/buy|cancel` | Market escrow, taxa 5% Prismas virtuais, só verificados. |
+| `GET/POST /api/trades`, `POST /api/trades/:id/accept|decline|cancel|confirm` | Trocas com dupla confirmação e escrow. |
+| `GET/POST /api/pvp/matches`, `POST .../:id/accept|decline|cancel` | PvP amigável resolvido no servidor, rating anti-farm, sem Prismas. |
+| `GET /api/notifications`, `POST /api/notifications/read-all`, `POST /api/notifications/:id/read` | Notificações gerais. |
+| `GET /api/me/online` | Resumo: online, não lidas, trocas/PvP pendentes. |
+| Admin: `GET /api/admin/chat/reports`, `POST /api/admin/chat/messages/:id/delete`, `POST /api/admin/users/:id/mute|unmute`, `POST /api/admin/typemons/:id/verify`, `GET /api/admin/treasury` | Moderação e tesouraria virtual. |
+
+Anti-forja 0.21.0: espécie fora do catálogo oficial é recusada; cliente não
+credita carteira/inventário (403 + flag); Market/leilão/trocas só aceitam
+Typemon verificados; PATCH não muda espécie/rank/shiny.
+
 ## Anti-burla (o que já existe)
 
 - **Carteira como livro-razão** (`wallet_ledger`): saldo é a soma dos
@@ -400,6 +437,9 @@ local basta correr sem `DATABASE_URL` (SQLite em `server/data/`).
   provar a captura exige simulação no servidor (passo futuro). Quem
   reclamar primeiro fica com as vagas — vale rate limit/flags/ban para
   abuso, e `instance_key` deve ser gerado por captura no cliente.
-- Liquidação de leilões expirados corre num timer de 60 s por processo e
-  de forma preguiçosa nas rotas de leilão (até 100 por passagem); sem
-  anti-sniping (lance no último segundo não prolonga o prazo).
+- Liquidação de leilões/Market/trocas/PvP expirados corre num timer de 60 s
+  por processo e de forma preguiçosa nas rotas (até 100 por passagem).
+  Leilão tem anti-snipe desde a 0.21.0 (lance nos últimos 120 s estende).
+- 0.21.0: presença/chat são polling (sem WebSocket); PvP é simulado pelo
+  servidor, não interativo em tempo real; captura local só vira Typemon
+  verificado via encontro oficial no servidor.

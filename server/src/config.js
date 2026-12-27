@@ -124,6 +124,28 @@ function loadConfig(overrides = {}) {
       maxAuctionQuantity: 10000,
       defaultAuctionDurationHours: 48,
       maxAuctionDurationHours: 24 * 30,
+      // 0.21.0 online/economia segura.
+      auctionAntiSnipeSeconds: 120,
+      auctionAntiSnipeMaxExtensions: 10,
+      maxActiveAuctionsPerCharacter: 10,
+      maxActiveMarketListingsPerCharacter: 10,
+      maxMarketPrice: 10000000,
+      marketFeePercent: 5,
+      defaultMarketDurationHours: 72,
+      maxTradePrismas: 1000000,
+      maxActiveTradesPerCharacter: 5,
+      presenceTtlSeconds: 90,
+      chatMaxLength: 280,
+      encounterTtlSeconds: 600,
+      maxOpenEncountersPerCharacter: 3,
+      // 0.24.0 captura oficial: tentativas por encontro e ritmo.
+      maxCaptureAttemptsPerEncounter: 20,
+      encounterCreatePerHour: 120,
+      captureAttemptPerHour: 300,
+      importMaxPrismas: 5000,
+      importMaxCoins: 50000,
+      importMaxTypemons: 120,
+      importMaxItemQuantity: 999,
       ...(overrides.limits || {}),
     },
     // Pagamentos reais DESATIVADOS (0.11.0): constante, sem env/override que
@@ -131,10 +153,29 @@ function loadConfig(overrides = {}) {
     // (TYPEMON_PAYMENT_PROVIDER / _PUBLIC_KEY / _WEBHOOK_SECRET) não são
     // lidas aqui e defini-las não ativa Pix/checkout/webhook.
     paymentsEnabled: false,
+    // 0.23.0 TopIdle (ranking/diretório, não hospedagem): recompensa por
+    // voto via webhook assinado. Sem segredo configurado, a rota responde
+    // 503 e nada é creditado. Segredo só no servidor (env), nunca no cliente.
+    topidle: {
+      webhookSecret: overrides.topidleWebhookSecret !== undefined
+        ? overrides.topidleWebhookSecret
+        : (env.TOPIDLE_WEBHOOK_SECRET || null),
+      gameId: overrides.topidleGameId !== undefined
+        ? overrides.topidleGameId
+        : (env.TOPIDLE_GAME_ID || null),
+      rewardPrismas: Math.min(50, parsePositiveInt(
+        overrides.topidleRewardPrismas !== undefined
+          ? overrides.topidleRewardPrismas : env.TOPIDLE_REWARD_PRISMAS, 5)),
+      rewardItem: overrides.topidleRewardItem !== undefined
+        ? overrides.topidleRewardItem : (env.TOPIDLE_REWARD_ITEM || 'isca'),
+      rewardItemQuantity: Math.min(10, parsePositiveInt(
+        overrides.topidleRewardItemQuantity !== undefined
+          ? overrides.topidleRewardItemQuantity : env.TOPIDLE_REWARD_ITEM_QTY, 1)),
+    },
     serverId: 'galatico',
     serverName,
     servers: [
-      { id: 'galatico', name: serverName, status: 'local' },
+      { id: 'galatico', name: serverName, status: 'online' },
       { id: 'mercurio', name: 'Mercúrio', status: 'coming_soon' },
       { id: 'venus', name: 'Vênus', status: 'coming_soon' },
       { id: 'terra', name: 'Terra', status: 'coming_soon' },
@@ -144,6 +185,20 @@ function loadConfig(overrides = {}) {
       { id: 'urano', name: 'Urano', status: 'coming_soon' },
       { id: 'netuno', name: 'Netuno', status: 'coming_soon' },
     ],
+    // 0.24.0 lançamento: URL pública oficial (só depois do deploy do
+    // Renan; vazia = não anunciada, nunca inventada) e modo manutenção
+    // (bloqueia mutações de jogadores; health/status/admin continuam).
+    publicSiteUrl: overrides.publicSiteUrl !== undefined
+      ? overrides.publicSiteUrl : (env.PUBLIC_SITE_URL || null),
+    maintenanceMode: overrides.maintenanceMode !== undefined
+      ? Boolean(overrides.maintenanceMode)
+      : parseBoolean(env.MAINTENANCE_MODE, false),
+    // Só para testes locais (nunca lido do ambiente): força o sorteio
+    // do encontro/captura para casos determinísticos (ex.: Supremo).
+    encounterRollOverride: typeof overrides.encounterRollOverride === 'function'
+      ? overrides.encounterRollOverride : null,
+    captureRandom: typeof overrides.captureRandom === 'function'
+      ? overrides.captureRandom : null,
     logger: overrides.logger || null, // função (linha string) opcional; nunca recebe segredos
   };
 }

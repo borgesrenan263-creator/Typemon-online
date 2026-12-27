@@ -5,8 +5,10 @@ const { createDatabase, redactSecrets } = require('./db');
 const security = require('./security');
 const supremes = require('./supremes');
 const entitlements = require('./entitlements');
+const catalog = require('./catalog');
+const crypto = require('node:crypto');
 
-const VERSION = '0.11.0';
+const VERSION = '0.25.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -120,6 +122,10 @@ function publicTypemon(row) {
     level: row.level,
     xp: row.xp,
     shiny: row.shiny === 1,
+    rank: row.rank || 'B',
+    origin: row.origin || 'client_reported',
+    verified: row.verified === 1,
+    species: catalog.SPECIES[row.species_id] || null,
     data,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -170,6 +176,21 @@ class RateLimiter {
 function createApp(config) {
   const db = createDatabase(config);
   const rateLimiter = new RateLimiter();
+  const startedAt = Date.now();
+  // 0.25.0 métricas em memória (sem PII): contadores por rota-modelo,
+  // erros e latência agregada. Lidas só pelo admin; reiniciam no deploy.
+  const metrics = { requests: 0, errors: 0, total_ms: 0, max_ms: 0,
+    by_route: {}, encounters_created: 0, capture_attempts: 0,
+    captures_official: 0, supremes_claimed_official: 0 };
+  function recordMetric(method, pathname, status, ms) {
+    metrics.requests += 1;
+    metrics.total_ms += ms;
+    metrics.max_ms = Math.max(metrics.max_ms, ms);
+    if (status >= 400) metrics.errors += 1;
+    const model = pathname.replace(/\/[0-9a-f-]{36}(?=\/|$)/gi, '/:id');
+    const key = `${method} ${model} ${status >= 500 ? '5xx' : status >= 400 ? '4xx' : '2xx'}`;
+    metrics.by_route[key] = (metrics.by_route[key] || 0) + 1;
+  }
 
   // ---------- persistência / domínio ----------
 
@@ -452,6 +473,7 @@ function createApp(config) {
       fee_amount: row.fee_amount,
       seller_proceeds: row.seller_proceeds,
       fee_percent: auctionFeePercent(),
+      extensions: row.extensions || 0,
       starts_at: row.starts_at,
       ends_at: row.ends_at,
       settled_at: row.settled_at,
@@ -826,10 +848,16 @@ function createApp(config) {
   function validateTypemonFields(body, { partial = false } = {}) {
     const fields = {};
     if (!partial || body.species_id !== undefined) {
-      if (typeof body.species_id !== 'string' || !SPECIES_ID_RE.test(body.species_id)) {
-        throw badRequest('invalid_species_id', 'species_id inválido.');
+      if (typeof body.species_id !== 'string' || !catalog.SPECIES[body.species_id]) {
+        throw badRequest('unknown_species', 'Espécie fora do catálogo oficial (180 espécies).');
       }
       fields.species_id = body.species_id;
+    }
+    if (body.rank !== undefined) {
+      if (!catalog.RANKS.includes(body.rank)) {
+        throw badRequest('invalid_rank', 'rank deve ser D, C, B, A, S, SS ou SSS.');
+      }
+      fields.rank = body.rank;
     }
     if (body.nickname !== undefined) {
       if (body.nickname !== null
@@ -852,30 +880,45 @@ function createApp(config) {
     }
     if (body.shiny !== undefined) fields.shiny = body.shiny ? 1 : 0;
     if (body.data !== undefined) {
+      // Só metadados cosméticos: stats/rank/shiny forjados em data são ignorados.
       if (!isPlainObject(body.data)) throw badRequest('invalid_data', 'data deve ser um objeto JSON.');
-      fields.data_json = JSON.stringify(body.data);
+      const clean = {};
+      if (typeof body.data.favorite === 'boolean') clean.favorite = body.data.favorite;
+      if (typeof body.data.note === 'string') clean.note = body.data.note.slice(0, 120);
+      fields.data_json = JSON.stringify(clean);
     }
     return fields;
   }
 
+  // Registo reportado pelo cliente (captura local): entra NÃO verificado.
+  // Só encontros rolados pelo servidor criam Typemon verificado — e só
+  // verificados entram em Market/leilão/trocas (anti-forja de economia).
   async function handleCreateTypemon(req, characterId, body, ip) {
     const { user } = (await authenticate(req));
     const character = (await ownedCharacter(user.id, characterId));
     requireObject(body);
+    rateLimiter.check(`typemon-create:${user.id}`, { max: 60, windowMs: 60 * 60 * 1000 });
     const fields = validateTypemonFields(body);
+    const rank = fields.rank ?? 'B';
+    if (rank === 'SSS' || (fields.shiny === 1 && (rank === 'SS' || rank === 'SSS'))) {
+      // Raridade extrema reportada sem encontro oficial: registar + flag.
+      (await flagSuspicious(user.id, character.id, 'unverified_rare_claim',
+        { species_id: fields.species_id, rank, shiny: fields.shiny === 1 }));
+    }
     const row = {
       id: security.newId(), character_id: character.id,
       species_id: fields.species_id, nickname: fields.nickname ?? null,
       level: fields.level ?? 1, xp: fields.xp ?? 0, shiny: fields.shiny ?? 0,
+      rank, origin: 'client_reported', verified: 0,
       data_json: fields.data_json ?? '{}', created_at: nowIso(), updated_at: nowIso(),
     };
     (await db.transaction(async () => {
       (await db.run(`INSERT INTO typemon_instances
-        (id, character_id, species_id, nickname, level, xp, shiny, data_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.id, row.character_id, row.species_id, row.nickname, row.level,
-          row.xp, row.shiny, row.data_json, row.created_at, row.updated_at]));
+        (id, character_id, species_id, nickname, level, xp, shiny, data_json, created_at, updated_at, rank, origin, verified)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [row.id, row.character_id, row.species_id, row.nickname, row.level,
+          row.xp, row.shiny, row.data_json, row.created_at, row.updated_at, row.rank, row.origin, row.verified]));
       (await audit('user', user.id, 'typemon.create', 'typemon', row.id,
-        { character_id: character.id, species_id: row.species_id }, ip));
+        { character_id: character.id, species_id: row.species_id, rank, verified: false }, ip));
     }));
     return { status: 201, body: { typemon: publicTypemon(row) } };
   }
@@ -892,7 +935,13 @@ function createApp(config) {
     }
     requireObject(body);
     const fields = validateTypemonFields(body, { partial: true });
-    delete fields.species_id; // espécie não muda depois de capturado
+    // Espécie/rank/shiny são identidade oficial: nunca mudam por PATCH.
+    delete fields.species_id; delete fields.rank; delete fields.shiny;
+    if (fields.level !== undefined && fields.level > existing.level + 5) {
+      (await flagSuspicious(user.id, character.id, 'level_jump',
+        { typemon_id: typemonId, from: existing.level, to: fields.level }));
+      throw new ApiError(422, 'level_jump', 'Nível não pode saltar mais de 5 de uma vez.');
+    }
     const merged = { ...existing, ...fields, updated_at: nowIso() };
     (await db.transaction(async () => {
       (await db.run(`UPDATE typemon_instances
@@ -920,6 +969,10 @@ function createApp(config) {
     const previous = (await idempotentResponse(user.id, scope, idempotencyKey));
     if (previous) return { status: 200, body: { ...previous, duplicate: true } };
 
+    if (body.delta > 0) {
+      throw new ApiError(403, 'inventory_credit_forbidden',
+        'Crédito de itens só pelo servidor (recompensa/Market/troca/importação).');
+    }
     if (Math.abs(body.delta) > config.limits.maxInventoryDelta) {
       (await flagSuspicious(user.id, character.id, 'oversized_inventory_delta',
         { item_id: body.item_id, delta: body.delta }));
@@ -955,6 +1008,14 @@ function createApp(config) {
       throw badRequest('invalid_reason', 'reason inválido.');
     }
     const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    if (amount > 0) {
+      // Anti-forja: cliente nunca credita a própria carteira. Créditos
+      // legítimos nascem no servidor (recompensa, leilão, Market, troca,
+      // importação única, admin) com ledger + idempotência.
+      (await flagSuspicious(user.id, character.id, 'wallet_credit_attempt', { currency, amount }));
+      throw new ApiError(403, 'wallet_credit_forbidden',
+        'Crédito de carteira só pelo servidor. Débitos (loja) continuam permitidos.');
+    }
     if (Math.abs(amount) > config.limits.maxWalletDelta) {
       (await flagSuspicious(user.id, character.id, 'oversized_wallet_delta', { currency, amount }));
       (await audit('system', user.id, 'anti_cheat.oversized_wallet_delta', 'character',
@@ -975,6 +1036,155 @@ function createApp(config) {
     }));
     return { status: 200, body: result };
   }
+
+  // ---------- TopIdle: recompensa por voto (0.23.0) ----------
+  // Docs oficiais: https://topidle.com/integracao.html
+  // Webhook POST assinado HMAC-SHA256 de "{timestamp}.{corpo cru}" com o
+  // segredo do webhook; responder 2xx em 5s; eventId idempotente (409 se
+  // já pago); vote.test valida sem creditar; jogador não encontrado
+  // responde 404 SEM gravar o eventId (volta corrigido com o mesmo id).
+  // Prêmio 100% virtual (Prismas virtuais + item), via rewards pendentes
+  // reclamáveis no jogo — sem dinheiro real, sem condicionar o acesso.
+  async function handleTopIdleWebhook(req, body, ip) {
+    const topidle = config.topidle || {};
+    if (!topidle.webhookSecret) {
+      throw new ApiError(503, 'topidle_not_configured',
+        'Recompensa TopIdle ainda não configurada neste servidor.');
+    }
+    const timestamp = String(req.headers['x-topidle-timestamp'] || '');
+    const received = String(req.headers['x-topidle-signature'] || '');
+    if (!/^\d+$/.test(timestamp) || !received.startsWith('sha256=')) {
+      throw badRequest('topidle_bad_signature', 'Assinatura TopIdle em falta.');
+    }
+    if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {
+      throw badRequest('topidle_stale_event', 'Evento TopIdle velho demais.');
+    }
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(body || {});
+    const expected = crypto.createHmac('sha256', topidle.webhookSecret)
+      .update(`${timestamp}.${rawBody}`).digest('hex');
+    const a = Buffer.from(received.slice(7), 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new ApiError(401, 'topidle_bad_signature', 'Assinatura TopIdle inválida.');
+    }
+    requireObject(body || {});
+    if (body.type === 'vote.test') {
+      return { status: 200, body: { ok: true, test: true } };
+    }
+    if (body.type !== 'vote.created') {
+      throw badRequest('topidle_unknown_event', 'Tipo de evento TopIdle desconhecido.');
+    }
+    const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+    if (eventId.length < 4 || eventId.length > 128) {
+      throw badRequest('topidle_bad_event', 'eventId inválido.');
+    }
+    if (topidle.gameId && body.gameId && String(body.gameId) !== String(topidle.gameId)) {
+      throw new ApiError(403, 'topidle_wrong_game', 'Evento de outro jogo.');
+    }
+    const existing = await db.get(
+      'SELECT event_id FROM topidle_vote_events WHERE event_id = ?', [eventId]);
+    if (existing) {
+      // Docs: 409 = "já processei", marca entregue sem pagar de novo.
+      return { status: 409, body: { error: { code: 'already_processed',
+        message: 'Este voto já foi recompensado.' } } };
+    }
+    // Resolver jogador: email (modo e-mail) ou playerIdentifier
+    // (character_id exato do botão, username ou nome do personagem único).
+    let user = null;
+    let character = null;
+    const identifier = typeof body.playerIdentifier === 'string'
+      ? body.playerIdentifier.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (email) {
+      user = await db.get('SELECT * FROM users WHERE lower(email) = ?', [email]);
+    } else if (identifier) {
+      character = await db.get('SELECT * FROM characters WHERE id = ?', [identifier]);
+      if (character) {
+        user = await db.get('SELECT * FROM users WHERE id = ?', [character.user_id]);
+      } else {
+        user = await db.get('SELECT * FROM users WHERE lower(username) = ?',
+          [identifier.toLowerCase()]);
+        if (!user) {
+          const matches = await db.all(
+            'SELECT * FROM characters WHERE lower(name) = ?', [identifier.toLowerCase()]);
+          if (matches.length > 1) {
+            throw new ApiError(422, 'player_ambiguous',
+              'Há mais de um personagem com esse nome; vote pelo botão dentro do jogo.');
+          }
+          if (matches.length === 1) {
+            [character] = matches;
+            user = await db.get('SELECT * FROM users WHERE id = ?', [character.user_id]);
+          }
+        }
+      }
+    }
+    if (!user) {
+      // 404 sem gravar o eventId: o jogador corrige e o voto volta.
+      throw new ApiError(404, 'player_not_found',
+        'Jogador não encontrado. Confira o identificador e vote pelo botão do jogo.');
+    }
+    if (await activeBan(user.id)) {
+      throw new ApiError(403, 'account_banned', 'Conta banida.');
+    }
+    const rewardPrismas = Math.max(0, Math.min(50, Number(topidle.rewardPrismas) || 0));
+    const rewardItem = typeof topidle.rewardItem === 'string' && ITEM_ID_RE.test(topidle.rewardItem)
+      ? topidle.rewardItem : '';
+    const rewardItemQty = Math.max(0, Math.min(10, Number(topidle.rewardItemQuantity) || 0));
+    const identifierHash = crypto.createHash('sha256')
+      .update(email || identifier).digest('hex');
+    const result = await db.transaction(async () => {
+      const again = await db.get(
+        'SELECT event_id FROM topidle_vote_events WHERE event_id = ?', [eventId]);
+      if (again) return { duplicate: true, rewardIds: [] };
+      const rewardIds = [];
+      const createdAt = nowIso();
+      if (rewardPrismas > 0) {
+        const rewardId = security.newId();
+        await db.run(`INSERT INTO rewards
+          (id, user_id, reward_type, currency, amount, item_id, quantity,
+           reason, status, created_by, created_at, idempotency_key)
+          VALUES (?, ?, 'currency', 'prismas', ?, NULL, NULL,
+           'topidle_vote', 'pending', 'topidle', ?, ?)`,
+          [rewardId, user.id, rewardPrismas, createdAt, `topidle:${eventId}:prismas`]);
+        rewardIds.push(rewardId);
+      }
+      if (rewardItem && rewardItemQty > 0) {
+        const rewardId = security.newId();
+        await db.run(`INSERT INTO rewards
+          (id, user_id, reward_type, currency, amount, item_id, quantity,
+           reason, status, created_by, created_at, idempotency_key)
+          VALUES (?, ?, 'item', NULL, NULL, ?, ?,
+           'topidle_vote', 'pending', 'topidle', ?, ?)`,
+          [rewardId, user.id, rewardItem, rewardItemQty, createdAt,
+            `topidle:${eventId}:item`]);
+        rewardIds.push(rewardId);
+      }
+      await db.run(`INSERT INTO topidle_vote_events
+        (event_id, game_id, user_id, character_id, identifier_hash,
+         voted_at, next_vote_at, reward_ids_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [eventId, body.gameId ? String(body.gameId).slice(0, 128) : null,
+          user.id, character ? character.id : null, identifierHash,
+          typeof body.votedAt === 'string' ? body.votedAt.slice(0, 64) : null,
+          typeof body.nextVoteAt === 'string' ? body.nextVoteAt.slice(0, 64) : null,
+          JSON.stringify(rewardIds), createdAt]);
+      await notify(user.id, character ? character.id : null, 'topidle_vote',
+        `🗳 Obrigado pelo voto no TopIdle! Recompensa pronta a reclamar: `
+        + `${rewardPrismas} Prismas virtuais`
+        + (rewardItem ? ` + ${rewardItemQty}× ${rewardItem}` : '') + '.',
+        { event_id: eventId, reward_ids: rewardIds });
+      await audit('system', user.id, 'topidle.vote_reward', 'user', user.id,
+        { event_id: eventId, prismas: rewardPrismas, item: rewardItem || null }, ip);
+      return { duplicate: false, rewardIds };
+    });
+    if (result.duplicate) {
+      return { status: 409, body: { error: { code: 'already_processed',
+        message: 'Este voto já foi recompensado.' } } };
+    }
+    return { status: 200, body: { ok: true, eventId,
+      rewards: result.rewardIds, nextVoteAt: body.nextVoteAt || null } };
+  }
+
 
   async function handleClaimReward(req, rewardId, body, ip) {
     const { user } = (await authenticate(req));
@@ -1349,11 +1559,17 @@ function createApp(config) {
     const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
     const extraSnapshot = sanitizeSnapshot(body.snapshot, 'snapshot');
 
+    rateLimiter.check(`auction-create:${user.id}`, { max: 30, windowMs: 60 * 60 * 1000 });
     const result = (await db.transaction(async () => {
       if (idempotencyKey) {
         const existing = (await db.get(`SELECT * FROM auctions
           WHERE seller_character_id = ? AND idempotency_key = ?`, [character.id, idempotencyKey]));
         if (existing) return { auction: existing, duplicate: true };
+      }
+      const activeCount = (await db.get(`SELECT COUNT(*) AS n FROM auctions
+        WHERE seller_character_id = ? AND status = 'active'`, [character.id])).n;
+      if (activeCount >= ((config.limits && config.limits.maxActiveAuctionsPerCharacter) || 10)) {
+        throw new ApiError(429, 'auction_limit', 'Limite de leilões ativos atingido.');
       }
       let supremeInstanceId = null;
       let typemonId = null;
@@ -1398,6 +1614,13 @@ function createApp(config) {
         if ((await activeAuctionForTypemon(typemon.id))) {
           throw new ApiError(409, 'typemon_listed', 'Typemon já está em leilão ativo.');
         }
+        if (typemon.verified !== 1) {
+          throw new ApiError(422, 'typemon_unverified',
+            'Só Typemon verificados (encontro oficial) entram em leilão.');
+        }
+        if ((await activeMarketForTypemon(typemon.id))) {
+          throw new ApiError(409, 'typemon_listed', 'Typemon está no Market.');
+        }
         typemonId = typemon.id;
         snapshot = {
           ...extraSnapshot,
@@ -1407,6 +1630,8 @@ function createApp(config) {
           level: typemon.level,
           xp: typemon.xp,
           shiny: typemon.shiny === 1,
+          rank: typemon.rank || 'B',
+          verified: typemon.verified === 1,
           specs: parseJsonSafe(typemon.data_json, {}),
         };
       } else {
@@ -1616,11 +1841,21 @@ function createApp(config) {
          status, escrow_amount, idempotency_key, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, 'bid', 'active', ?, ?, ?, ?)`, [bid.id, bid.auction_id, bid.bidder_user_id, bid.bidder_character_id,
           bid.amount, bid.escrow_amount, bid.idempotency_key, bid.created_at, bid.updated_at]));
+      // Anti-snipe: lance nos últimos 120s estende o fim (máx. 10 vezes).
+      const antiSnipeSec = (config.limits && config.limits.auctionAntiSnipeSeconds) || 120;
+      const maxExt = (config.limits && config.limits.auctionAntiSnipeMaxExtensions) || 10;
+      let endsAt = auction.ends_at;
+      let extensions = auction.extensions || 0;
+      if (Date.parse(auction.ends_at) - Date.now() < antiSnipeSec * 1000 && extensions < maxExt) {
+        endsAt = new Date(Date.now() + antiSnipeSec * 1000).toISOString();
+        extensions += 1;
+      }
       (await db.run(`UPDATE auctions
         SET current_price = ?, highest_bid_id = ?, highest_bidder_user_id = ?,
-            highest_bidder_character_id = ?, updated_at = ?
-        WHERE id = ? AND status = 'active'`, [amount, bid.id, user.id, character.id, nowIso(), auction.id]));
-      (await auctionHistory(auction.id, user.id, 'bid', { bid_id: bid.id, amount }));
+            highest_bidder_character_id = ?, ends_at = ?, extensions = ?, updated_at = ?
+        WHERE id = ? AND status = 'active'`, [amount, bid.id, user.id, character.id, endsAt, extensions, nowIso(), auction.id]));
+      (await auctionHistory(auction.id, user.id, 'bid',
+        { bid_id: bid.id, amount, ends_at: endsAt, extensions }));
       (await notify(auction.seller_user_id, auction.seller_character_id, 'auction_bid',
         `Novo lance de ${amount} Prismas no seu leilão.`,
         { auction_id: auction.id, amount }));
@@ -2294,11 +2529,1485 @@ function createApp(config) {
     return { status: 201, body: { reward: publicReward(reward), duplicate: false } };
   }
 
+
+  // ---------- 0.21.0: online real + economia segura ----------
+  const PRESENCE_LOCATIONS = new Set(['cidade', 'floresta', 'praia', 'caverna',
+    'vulcao', 'neve', 'ceu', 'arena', 'market', 'leilao']);
+  const CHAT_CHANNELS = new Set(['galatico']);
+  // Moderação básica original: links fora, palavrões mascarados, spam travado.
+  const CHAT_BANNED = ['merda', 'caralho', 'puta', 'foda', 'cuzao', 'cuzão',
+    'viado', 'bicha', 'retardado', 'idiota', 'burro'];
+  const limitOf = (key, fallback) => (config.limits && config.limits[key]) || fallback;
+
+  async function characterName(characterId) {
+    const row = (await db.get('SELECT name FROM characters WHERE id = ?', [characterId]));
+    return row ? row.name : null;
+  }
+
+  async function activeMarketForTypemon(typemonId) {
+    return (await db.get(
+      "SELECT * FROM market_listings WHERE typemon_id = ? AND status = 'active'", [typemonId])) || null;
+  }
+
+  async function activeTradeForTypemon(typemonId) {
+    return (await db.get(`SELECT * FROM trades
+      WHERE status IN ('proposed', 'accepted')
+        AND (offer_typemon_id = ? OR request_typemon_id = ?)`, [typemonId, typemonId])) || null;
+  }
+
+  async function requireTradableTypemon(characterId, typemonId) {
+    const typemon = (await db.get(
+      'SELECT * FROM typemon_instances WHERE id = ? AND character_id = ?', [typemonId, characterId]));
+    if (!typemon) throw notFound('Typemon');
+    if (typemon.verified !== 1) {
+      throw new ApiError(422, 'typemon_unverified',
+        'Só Typemon verificados (encontro oficial) entram na economia online.');
+    }
+    if ((await activeAuctionForTypemon(typemonId)) || (await activeMarketForTypemon(typemonId))
+      || (await activeTradeForTypemon(typemonId))) {
+      throw new ApiError(409, 'typemon_busy', 'Typemon já está em leilão/Market/troca.');
+    }
+    return typemon;
+  }
+
+  function typemonSnapshot(typemon) {
+    return {
+      species_id: typemon.species_id, nickname: typemon.nickname,
+      level: typemon.level, rank: typemon.rank || 'B',
+      shiny: typemon.shiny === 1, verified: typemon.verified === 1,
+      stage: (catalog.SPECIES[typemon.species_id] || {}).stage || 1,
+    };
+  }
+
+  // ----- presença -----
+  async function handlePresenceHeartbeat(req, body) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    const character = (await ownedCharacter(user.id, body.character_id || ''));
+    const location = PRESENCE_LOCATIONS.has(body.location) ? body.location : 'cidade';
+    const status = ['online', 'busy', 'away'].includes(body.status) ? body.status : 'online';
+    (await db.run(`INSERT INTO presence (character_id, user_id, server_id, location, status, last_seen_at)
+      VALUES (?, ?, 'galatico', ?, ?, ?)
+      ON CONFLICT (character_id) DO UPDATE SET user_id = excluded.user_id,
+        location = excluded.location, status = excluded.status, last_seen_at = excluded.last_seen_at`,
+    [character.id, user.id, location, status, nowIso()]));
+    return { status: 200, body: { ok: true, server_id: 'galatico', location, status, ttl_seconds: limitOf('presenceTtlSeconds', 90) } };
+  }
+
+  async function handlePresenceList(req) {
+    const { user } = (await authenticate(req));
+    const cutoff = new Date(Date.now() - limitOf('presenceTtlSeconds', 90) * 1000).toISOString();
+    const rows = (await db.all(`SELECT p.*, c.name AS character_name, u.username
+      FROM presence p JOIN characters c ON c.id = p.character_id
+      JOIN users u ON u.id = p.user_id
+      WHERE p.last_seen_at > ? ORDER BY p.last_seen_at DESC LIMIT 100`, [cutoff]));
+    const blocked = new Set((await db.all(
+      'SELECT blocked_user_id FROM chat_blocks WHERE blocker_user_id = ?', [user.id]))
+      .map((r) => r.blocked_user_id));
+    const players = rows.filter((r) => !blocked.has(r.user_id)).map((r) => ({
+      character_id: r.character_id, character_name: r.character_name,
+      username: r.username, location: r.location, status: r.status,
+      is_me: r.user_id === user.id, last_seen_at: r.last_seen_at,
+    }));
+    return { status: 200, body: { server_id: 'galatico', server_name: config.serverName, online: players.length, players } };
+  }
+
+  // ----- chat moderado -----
+  function moderateChatText(raw) {
+    let text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text) throw badRequest('empty_message', 'Mensagem vazia.');
+    if (text.length > limitOf('chatMaxLength', 280)) {
+      throw badRequest('message_too_long', `Mensagem até ${limitOf('chatMaxLength', 280)} caracteres.`);
+    }
+    if (/(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|gg|xyz|top)\b)/i.test(text)) {
+      throw new ApiError(422, 'links_not_allowed', 'Links não são permitidos no chat do Galático.');
+    }
+    if (/(.)\1{9,}/.test(text)) {
+      throw new ApiError(422, 'spam_detected', 'Mensagem repetitiva demais.');
+    }
+    for (const word of CHAT_BANNED) {
+      text = text.replace(new RegExp(`\\b${word}\\b`, 'gi'), '***');
+    }
+    return text;
+  }
+
+  async function handleChatSend(req, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    const character = (await ownedCharacter(user.id, body.character_id || ''));
+    const channel = body.channel || 'galatico';
+    if (!CHAT_CHANNELS.has(channel)) throw badRequest('invalid_channel', 'Canal inválido.');
+    rateLimiter.check(`chat:${user.id}`, { max: 12, windowMs: 60 * 1000 });
+    const mute = (await db.get('SELECT * FROM chat_mutes WHERE user_id = ?', [user.id]));
+    if (mute && (!mute.expires_at || mute.expires_at > nowIso())) {
+      throw new ApiError(403, 'chat_muted', 'Chat silenciado pela moderação.');
+    }
+    const text = moderateChatText(body.body);
+    const last = (await db.get(`SELECT body, created_at FROM chat_messages
+      WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, [user.id]));
+    if (last && last.body === text && Date.now() - Date.parse(last.created_at) < 30000) {
+      throw new ApiError(429, 'duplicate_message', 'Não repita a mesma mensagem tão rápido.');
+    }
+    const row = {
+      id: security.newId(), channel, user_id: user.id,
+      character_id: character.id, body: text, created_at: nowIso(),
+    };
+    (await db.run(`INSERT INTO chat_messages (id, channel, user_id, character_id, body, status, created_at)
+      VALUES (?, ?, ?, ?, ?, 'visible', ?)`,
+    [row.id, row.channel, row.user_id, row.character_id, row.body, row.created_at]));
+    (await audit('user', user.id, 'chat.send', 'chat_message', row.id, { channel }, ip));
+    return {
+      status: 201,
+      body: {
+        message: {
+          id: row.id, channel, body: text, character_id: character.id,
+          character_name: character.name, username: user.username,
+          is_me: true, created_at: row.created_at,
+        },
+      },
+    };
+  }
+
+  async function handleChatList(req, url) {
+    const { user } = (await authenticate(req));
+    const channel = url.searchParams.get('channel') || 'galatico';
+    if (!CHAT_CHANNELS.has(channel)) throw badRequest('invalid_channel', 'Canal inválido.');
+    const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const after = url.searchParams.get('after') || '';
+    const rows = after
+      ? (await db.all(`SELECT m.*, c.name AS character_name, u.username FROM chat_messages m
+          JOIN characters c ON c.id = m.character_id JOIN users u ON u.id = m.user_id
+          WHERE m.channel = ? AND m.status = 'visible' AND m.created_at > ?
+          ORDER BY m.created_at ASC, m.id ASC LIMIT ?`, [channel, after, limit]))
+      : (await db.all(`SELECT m.*, c.name AS character_name, u.username FROM chat_messages m
+          JOIN characters c ON c.id = m.character_id JOIN users u ON u.id = m.user_id
+          WHERE m.channel = ? AND m.status = 'visible'
+          ORDER BY m.created_at DESC, m.id DESC LIMIT ?`, [channel, limit])).reverse();
+    const blocked = new Set((await db.all(
+      'SELECT blocked_user_id FROM chat_blocks WHERE blocker_user_id = ?', [user.id]))
+      .map((r) => r.blocked_user_id));
+    const messages = rows.filter((r) => !blocked.has(r.user_id)).map((r) => ({
+      id: r.id, channel: r.channel, body: r.body,
+      character_id: r.character_id, character_name: r.character_name,
+      username: r.username, is_me: r.user_id === user.id, created_at: r.created_at,
+    }));
+    return { status: 200, body: { channel, messages } };
+  }
+
+  async function handleChatReport(req, messageId, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body || {});
+    const message = (await db.get('SELECT * FROM chat_messages WHERE id = ?', [messageId]));
+    if (!message) throw notFound('Mensagem');
+    if (message.user_id === user.id) throw badRequest('own_message', 'Não pode denunciar a própria mensagem.');
+    (await db.run(`INSERT OR IGNORE INTO chat_reports
+      (id, reporter_user_id, message_id, reason, status, created_at)
+      VALUES (?, ?, ?, ?, 'open', ?)`,
+    [security.newId(), user.id, messageId, String(body.reason || '').slice(0, 200), nowIso()]));
+    (await audit('user', user.id, 'chat.report', 'chat_message', messageId, {}, ip));
+    return { status: 200, body: { ok: true, message: 'Denúncia registada para a moderação.' } };
+  }
+
+  async function handleChatBlock(req, body, unblock) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    const target = (await db.get('SELECT id FROM users WHERE lower(username) = lower(?)',
+      [String(body.username || '')]));
+    if (!target || target.id === user.id) throw notFound('Jogador');
+    if (unblock) {
+      (await db.run('DELETE FROM chat_blocks WHERE blocker_user_id = ? AND blocked_user_id = ?',
+        [user.id, target.id]));
+    } else {
+      (await db.run(`INSERT OR IGNORE INTO chat_blocks (blocker_user_id, blocked_user_id, created_at)
+        VALUES (?, ?, ?)`, [user.id, target.id, nowIso()]));
+    }
+    return { status: 200, body: { ok: true, blocked: !unblock, username: body.username } };
+  }
+
+  // ----- encontros oficiais (anti-forja) — 0.25.0 -----
+  // O servidor rola espécie/rank/shiny/nível E cada tentativa de captura.
+  // O cliente só informa bioma, dica de nível (limitada à banda), Catchboll
+  // e uma leitura de HP/status limitada (nunca espécie/rank/shiny/chance).
+  // Iscas/Brilho Prisma/VIP locais NÃO alteram o sorteio oficial: são
+  // bónus do modo local; online vale a taxa oficial igual para todos.
+  const CATCHBOLL_MULT = { comum: 1.0, rara: 1.9, epica: 3.2, suprema: 5.0 };
+  const CAPTURE_BASE_BY_STAGE = { 1: 0.42, 2: 0.33, 3: 0.24 };
+
+  function captureChance(enc, body) {
+    const sp = catalog.SPECIES[enc.species_id] || { stage: 1 };
+    const ball = CATCHBOLL_MULT[body.ball] ? body.ball : 'comum';
+    // HP/status vêm do cliente (batalha local): limitados para o bónus
+    // máximo ser modesto e igual ao jogo; a rolagem é do servidor.
+    const hpFrac = Math.min(1, Math.max(0.05,
+      Number.isFinite(body.hp_frac) ? body.hp_frac : 1));
+    const statusBonus = body.has_status === true ? 1.25 : 1.0;
+    const chance = CAPTURE_BASE_BY_STAGE[sp.stage] * CATCHBOLL_MULT[ball]
+      * (1.65 - hpFrac) * statusBonus;
+    return { ball, hp_frac: hpFrac, chance: Math.min(0.96, Math.max(0.02, chance)) };
+  }
+
+  function encounterView(row) {
+    const sp = catalog.SPECIES[row.species_id] || {};
+    const supreme = supremes.officialSupremeVariant(
+      row.species_id, sp.class, row.rank, row.shiny === 1);
+    return {
+      id: row.id, biome: row.biome, species_id: row.species_id,
+      rank: row.rank, shiny: row.shiny === 1, level: row.level,
+      status: row.status, attempts: row.attempts || 0,
+      max_attempts: limitOf('maxCaptureAttemptsPerEncounter', 20),
+      source: row.source || 'manual', expires_at: row.expires_at,
+      verified: true, origin: 'official_encounter',
+      supreme: supreme ? { tier: supreme.tier,
+        supply_limit: supreme.supply_limit, variant_key: supreme.variant_key } : null,
+      capture_rules: { balls: Object.keys(CATCHBOLL_MULT),
+        note: 'Chance rolada pelo servidor por tentativa; bónus locais (isca/Brilho/VIP) não alteram o sorteio oficial.' },
+    };
+  }
+
+  async function handleCreateEncounter(req, characterId, body, ip) {
+    const { user } = (await authenticate(req));
+    const character = (await ownedCharacter(user.id, characterId));
+    requireObject(body);
+    const biome = body.biome;
+    if (!catalog.BIOMES.includes(biome) || biome === 'cidade') {
+      throw badRequest('invalid_biome', 'Bioma de encontro inválido.');
+    }
+    rateLimiter.check(`encounter:${user.id}`,
+      { max: limitOf('encounterCreatePerHour', 120), windowMs: 60 * 60 * 1000 });
+    const open = (await db.get(`SELECT COUNT(*) AS n FROM encounters
+      WHERE character_id = ? AND status = 'open' AND expires_at > ?`, [character.id, nowIso()])).n;
+    if (open >= limitOf('maxOpenEncountersPerCharacter', 3)) {
+      throw new ApiError(429, 'encounter_limit', 'Resolva os encontros abertos primeiro.');
+    }
+    const bands = { floresta: [3, 18], praia: [8, 24], caverna: [14, 32], vulcao: [20, 40], neve: [26, 46], ceu: [32, 55] };
+    const [lo, hi] = bands[biome];
+    const hint = Number.isInteger(body.level_hint) ? body.level_hint : lo;
+    let level = Math.max(lo, Math.min(hi, hint + crypto.randomInt(-2, 4)));
+    const pool = Object.entries(catalog.SPECIES).filter(([, sp]) => sp.biome === biome);
+    const weighted = [];
+    for (const [sid, sp] of pool) {
+      const copies = sp.stage === 1 ? 10 : (sp.stage === 2 && level >= 14 ? 4 : (sp.stage === 3 && level >= 32 ? 1 : 0));
+      for (let i = 0; i < copies; i += 1) weighted.push(sid);
+    }
+    let speciesId = weighted[crypto.randomInt(weighted.length)];
+    let rank = catalog.rollRank(crypto.randomInt(0, 1000000) / 1000000);
+    let shiny = crypto.randomInt(0, 1000000) / 1000000 < catalog.SHINY_CHANCE;
+    // Override só de testes locais (config sem env): determinístico.
+    if (config.encounterRollOverride) {
+      const forced = config.encounterRollOverride({ biome, level }) || {};
+      if (catalog.SPECIES[forced.species_id]
+        && catalog.SPECIES[forced.species_id].biome === biome) speciesId = forced.species_id;
+      if (catalog.RANKS.includes(forced.rank)) rank = forced.rank;
+      if (typeof forced.shiny === 'boolean') shiny = forced.shiny;
+      if (Number.isInteger(forced.level)) level = Math.max(lo, Math.min(hi, forced.level));
+    }
+    const source = body.source === 'auto_hunt' ? 'auto_hunt' : 'manual';
+    const row = {
+      id: security.newId(), character_id: character.id, biome,
+      species_id: speciesId, rank, shiny: shiny ? 1 : 0, level, source,
+      expires_at: new Date(Date.now() + limitOf('encounterTtlSeconds', 600) * 1000).toISOString(),
+      created_at: nowIso(),
+    };
+    (await db.run(`INSERT INTO encounters
+      (id, character_id, biome, species_id, rank, shiny, level, status, expires_at, created_at, attempts, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 0, ?)`,
+    [row.id, row.character_id, row.biome, row.species_id, row.rank, row.shiny,
+      row.level, row.expires_at, row.created_at, row.source]));
+    metrics.encounters_created += 1;
+    (await audit('system', user.id, 'encounter.roll', 'encounter', row.id,
+      { biome, species_id: speciesId, rank, shiny, source }, ip));
+    return { status: 201, body: { encounter: encounterView({ ...row, status: 'open', attempts: 0 }) } };
+  }
+
+  // Reivindica o serial Supremo dentro da transação da captura oficial.
+  // Esgotado não anula a captura: devolve sold_out honesto, sem serial.
+  async function claimOfficialSupreme(user, character, enc, typemonId, ip) {
+    const sp = catalog.SPECIES[enc.species_id] || {};
+    const variant = supremes.officialSupremeVariant(
+      enc.species_id, sp.class, enc.rank, enc.shiny === 1);
+    if (!variant) return null;
+    const now = nowIso();
+    const instanceKey = `official:${enc.id}`;
+    const existing = (await db.get(
+      'SELECT * FROM supreme_instances WHERE instance_key = ?', [instanceKey]));
+    if (existing) {
+      const registry = (await db.get(
+        'SELECT * FROM supreme_registry WHERE variant_key = ?', [variant.variant_key]));
+      return { claimed: true, duplicate: true, serial: existing.serial,
+        serial_label: supremes.serialLabel(existing.serial, variant.supply_limit),
+        supply_limit: variant.supply_limit, tier: variant.tier,
+        variant_key: variant.variant_key,
+        remaining: registry ? Math.max(0, registry.supply_limit - registry.claimed_count) : 0 };
+    }
+    (await db.run(`INSERT OR IGNORE INTO supreme_registry
+      (variant_key, species_id, tier, class_name, rank, shiny,
+       supply_limit, claimed_count, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    [variant.variant_key, variant.species_id, variant.tier, variant.class,
+      variant.rank, variant.shiny ? 1 : 0, variant.supply_limit, now, now]));
+    const claimed = (await db.run(`UPDATE supreme_registry
+      SET claimed_count = claimed_count + 1, updated_at = ?
+      WHERE variant_key = ? AND claimed_count < supply_limit`, [now, variant.variant_key]));
+    const registry = (await db.get(
+      'SELECT * FROM supreme_registry WHERE variant_key = ?', [variant.variant_key]));
+    if (claimed.changes === 0) {
+      return { claimed: false, sold_out: true, serial: 0,
+        supply_limit: variant.supply_limit, tier: variant.tier,
+        variant_key: variant.variant_key, remaining: 0 };
+    }
+    const serial = registry.claimed_count;
+    const instance = {
+      id: security.newId(), instance_key: instanceKey,
+      variant_key: variant.variant_key, serial,
+      owner_user_id: user.id, owner_character_id: character.id,
+      species_id: variant.species_id, tier: variant.tier,
+      class_name: variant.class, rank: variant.rank,
+      shiny: variant.shiny ? 1 : 0, status: 'owned',
+      specs_json: JSON.stringify({ typemon_id: typemonId, encounter_id: enc.id,
+        level: enc.level, origin: 'official_encounter' }),
+      history_json: JSON.stringify([{ event: 'official_capture', at: now, serial,
+        serial_label: supremes.serialLabel(serial, variant.supply_limit),
+        owner_user_id: user.id, owner_username: user.username,
+        character_id: character.id }]),
+      created_at: now, updated_at: now,
+    };
+    (await db.run(`INSERT INTO supreme_instances
+      (id, instance_key, variant_key, serial, owner_user_id, owner_character_id,
+       species_id, tier, class_name, rank, shiny, status, specs_json, history_json,
+       created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'owned', ?, ?, ?, ?)`,
+    [instance.id, instance.instance_key, instance.variant_key, instance.serial,
+      instance.owner_user_id, instance.owner_character_id, instance.species_id,
+      instance.tier, instance.class_name, instance.rank, instance.shiny,
+      instance.specs_json, instance.history_json, instance.created_at, instance.updated_at]));
+    metrics.supremes_claimed_official += 1;
+    (await audit('system', user.id, 'supreme.official_capture', 'supreme_instance',
+      instance.id, { variant_key: variant.variant_key, serial,
+        encounter_id: enc.id }, ip));
+    (await notify(user.id, character.id, 'supreme_claimed',
+      `Capturou ${variant.species_id} ${supremes.serialLabel(serial, variant.supply_limit)} (encontro oficial).`,
+      { variant_key: variant.variant_key, serial, instance_key: instanceKey }));
+    return { claimed: true, duplicate: false, serial,
+      serial_label: supremes.serialLabel(serial, variant.supply_limit),
+      supply_limit: variant.supply_limit, tier: variant.tier,
+      variant_key: variant.variant_key,
+      remaining: Math.max(0, registry.supply_limit - registry.claimed_count) };
+  }
+
+  async function handleResolveEncounter(req, characterId, encounterId, body, ip) {
+    const { user } = (await authenticate(req));
+    const character = (await ownedCharacter(user.id, characterId));
+    requireObject(body || {});
+    // 'capture' legado = uma tentativa (nunca captura garantida).
+    const action = body.action === 'capture' ? 'capture_attempt'
+      : (body.action || 'capture_attempt');
+    if (!['capture_attempt', 'flee'].includes(action)) {
+      throw badRequest('invalid_action', 'action deve ser capture_attempt ou flee.');
+    }
+    if (action === 'capture_attempt') {
+      rateLimiter.check(`capture:${user.id}`,
+        { max: limitOf('captureAttemptPerHour', 300), windowMs: 60 * 60 * 1000 });
+      if (body.ball !== undefined && !CATCHBOLL_MULT[body.ball]) {
+        throw badRequest('invalid_ball', 'Catchboll inválida.');
+      }
+    }
+    const attemptKey = validateIdempotencyKey(body.idempotency_key);
+    const result = (await db.transaction(async () => {
+      const enc = (await db.get('SELECT * FROM encounters WHERE id = ? AND character_id = ?',
+        [encounterId, character.id]));
+      if (!enc) throw notFound('Encontro');
+      // Repetir a mesma tentativa (rede caiu) devolve o mesmo resultado,
+      // sem rolar outra vez nem gastar outra Catchboll no servidor.
+      if (action === 'capture_attempt' && attemptKey
+        && enc.last_attempt_key === attemptKey && enc.last_attempt_json) {
+        return { ...parseJsonSafe(enc.last_attempt_json, {}), duplicate: true };
+      }
+      if (enc.status === 'captured' && enc.typemon_id) {
+        const existing = (await db.get('SELECT * FROM typemon_instances WHERE id = ?', [enc.typemon_id]));
+        return { captured: true, escaped: false, duplicate: true,
+          typemon: existing, attempts: enc.attempts || 0 };
+      }
+      if (enc.status !== 'open' || enc.expires_at <= nowIso()) {
+        (await db.run(`UPDATE encounters SET status = 'expired', resolved_at = ?
+          WHERE id = ? AND status = 'open'`, [nowIso(), enc.id]));
+        throw new ApiError(409, 'encounter_closed', 'Encontro expirado ou já resolvido.');
+      }
+      if (action === 'flee') {
+        (await db.run(`UPDATE encounters SET status = 'fled', resolved_at = ? WHERE id = ?`,
+          [nowIso(), enc.id]));
+        (await audit('user', user.id, 'encounter.flee', 'encounter', enc.id,
+          { reason: String(body.reason || 'flee').slice(0, 32) }, ip));
+        return { captured: false, escaped: false, fled: true, typemon: null,
+          attempts: enc.attempts || 0 };
+      }
+      const maxAttempts = limitOf('maxCaptureAttemptsPerEncounter', 20);
+      if ((enc.attempts || 0) >= maxAttempts) {
+        (await db.run(`UPDATE encounters SET status = 'fled', resolved_at = ? WHERE id = ?`,
+          [nowIso(), enc.id]));
+        throw new ApiError(409, 'capture_attempts_exhausted',
+          'Este Typemon escapou de vez (limite de tentativas do encontro).');
+      }
+      const { ball, hp_frac: hpFrac, chance } = captureChance(enc, body);
+      const roll = config.captureRandom ? config.captureRandom() : crypto.randomInt(0, 1000000) / 1000000;
+      const success = roll < chance;
+      const attempts = (enc.attempts || 0) + 1;
+      metrics.capture_attempts += 1;
+      if (!success) {
+        const out = { captured: false, escaped: true, duplicate: false,
+          typemon: null, attempts, max_attempts: maxAttempts,
+          chance: Math.round(chance * 1000) / 1000, ball };
+        (await db.run(`UPDATE encounters SET attempts = ?, last_attempt_key = ?,
+          last_attempt_json = ? WHERE id = ?`,
+        [attempts, attemptKey, JSON.stringify(out), enc.id]));
+        (await audit('system', user.id, 'encounter.capture_escape', 'encounter',
+          enc.id, { ball, hp_frac: hpFrac, chance: out.chance, attempts }, ip));
+        return out;
+      }
+      const nickname = typeof body.nickname === 'string' && body.nickname.length <= 24
+        ? body.nickname : null;
+      const row = {
+        id: security.newId(), character_id: character.id, species_id: enc.species_id,
+        nickname, level: enc.level, xp: 0, shiny: enc.shiny, rank: enc.rank,
+        origin: 'official_encounter', verified: 1,
+        data_json: '{}', created_at: nowIso(), updated_at: nowIso(),
+      };
+      (await db.run(`INSERT INTO typemon_instances
+        (id, character_id, species_id, nickname, level, xp, shiny, data_json, created_at, updated_at, rank, origin, verified)
+        VALUES (?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, 'official_encounter', 1)`,
+      [row.id, row.character_id, row.species_id, row.nickname, row.level, row.shiny,
+        row.created_at, row.updated_at, row.rank]));
+      const supreme = (await claimOfficialSupreme(user, character, enc, row.id, ip));
+      const out = { captured: true, escaped: false, duplicate: false,
+        typemon: row, supreme, attempts, max_attempts: maxAttempts,
+        chance: Math.round(chance * 1000) / 1000, ball };
+      (await db.run(`UPDATE encounters SET status = 'captured', typemon_id = ?,
+        attempts = ?, last_attempt_key = ?, last_attempt_json = ?, resolved_at = ?
+        WHERE id = ?`,
+      [row.id, attempts, attemptKey,
+        JSON.stringify({ ...out, typemon: publicTypemon(row) }), nowIso(), enc.id]));
+      metrics.captures_official += 1;
+      (await audit('system', user.id, 'encounter.capture', 'typemon', row.id,
+        { encounter_id: enc.id, species_id: enc.species_id, rank: enc.rank,
+          shiny: enc.shiny === 1, ball, attempts,
+          supreme_serial: supreme && supreme.claimed ? supreme.serial : 0 }, ip));
+      return out;
+    }));
+    const typemon = result.typemon
+      ? (result.typemon.species_id ? publicTypemon(result.typemon) : result.typemon) : null;
+    return {
+      status: result.captured && !result.duplicate ? 201 : 200,
+      body: {
+        captured: Boolean(result.captured),
+        escaped: Boolean(result.escaped),
+        fled: Boolean(result.fled),
+        duplicate: Boolean(result.duplicate),
+        attempts: result.attempts || 0,
+        max_attempts: result.max_attempts
+          || limitOf('maxCaptureAttemptsPerEncounter', 20),
+        chance: result.chance !== undefined ? result.chance : null,
+        ball: result.ball || null,
+        supreme: result.supreme || null,
+        typemon,
+      },
+    };
+  }
+
+  // ----- importação única do save local -----
+  async function handleImportLocal(req, characterId, body, ip) {
+    const { user } = (await authenticate(req));
+    const character = (await ownedCharacter(user.id, characterId));
+    requireObject(body);
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    if (!idempotencyKey) {
+      throw badRequest('idempotency_required', 'idempotency_key é obrigatória na importação.');
+    }
+    const existing = (await db.get('SELECT * FROM local_imports WHERE character_id = ?', [character.id]));
+    if (existing) {
+      if (existing.idempotency_key === idempotencyKey) {
+        return { status: 200, body: { duplicate: true, summary: parseJsonSafe(existing.summary_json, {}) } };
+      }
+      throw new ApiError(409, 'already_imported', 'Save local já foi importado para este personagem.');
+    }
+    const save = isPlainObject(body.save_state) ? body.save_state : {};
+    const clampInt = (v, max) => Math.max(0, Math.min(max, Number.isInteger(v) ? v : 0));
+    const prismas = clampInt(body.prismas ?? save.prismas, limitOf('importMaxPrismas', 5000));
+    const coins = clampInt(body.coins ?? save.coins, limitOf('importMaxCoins', 50000));
+    const claimedPrismas = Number.isInteger(body.prismas ?? save.prismas) ? (body.prismas ?? save.prismas) : 0;
+    const typemonsIn = Array.isArray(body.typemons) ? body.typemons.slice(0, limitOf('importMaxTypemons', 120)) : [];
+    const itemsIn = isPlainObject(body.items) ? body.items : {};
+    const summary = {
+      prismas_credited: prismas, coins_credited: coins,
+      prismas_clamped: claimedPrismas > prismas,
+      typemons_imported: 0, typemons_skipped: 0, ranks_capped: 0,
+      items_imported: 0, verified: false,
+      note: 'Importados ficam não verificados: jogáveis, fora da economia online até encontro oficial/admin.',
+    };
+    (await db.transaction(async () => {
+      if (prismas > 0) {
+        (await applyWalletDelta(character.id, 'prismas', prismas, 'local_import', `import:${character.id}:prismas`));
+      }
+      if (coins > 0) {
+        (await applyWalletDelta(character.id, 'moedas', coins, 'local_import', `import:${character.id}:moedas`));
+      }
+      for (const [itemId, qty] of Object.entries(itemsIn).slice(0, 200)) {
+        if (!ITEM_ID_RE.test(itemId) || !Number.isInteger(qty) || qty <= 0) continue;
+        (await applyInventoryDelta(character.id, itemId,
+          Math.min(qty, limitOf('importMaxItemQuantity', 999))));
+        summary.items_imported += 1;
+      }
+      for (const entry of typemonsIn) {
+        if (!isPlainObject(entry) || !catalog.SPECIES[entry.species_id || entry.species]) {
+          summary.typemons_skipped += 1; continue;
+        }
+        let rank = catalog.RANKS.includes(entry.rank) ? entry.rank : 'B';
+        if (rank === 'SS' || rank === 'SSS') { rank = 'S'; summary.ranks_capped += 1; }
+        const level = Math.max(1, Math.min(100, Number.isInteger(entry.level ?? entry.nivel) ? (entry.level ?? entry.nivel) : 1));
+        (await db.run(`INSERT INTO typemon_instances
+          (id, character_id, species_id, nickname, level, xp, shiny, data_json, created_at, updated_at, rank, origin, verified)
+          VALUES (?, ?, ?, ?, ?, 0, ?, '{}', ?, ?, ?, 'local_import', 0)`,
+        [security.newId(), character.id, entry.species_id || entry.species,
+          typeof entry.nickname === 'string' ? entry.nickname.slice(0, 24) : null,
+          level, entry.shiny ? 1 : 0, nowIso(), nowIso(), rank]));
+        summary.typemons_imported += 1;
+      }
+      (await db.run(`INSERT INTO local_imports (character_id, user_id, idempotency_key, summary_json, created_at)
+        VALUES (?, ?, ?, ?, ?)`,
+      [character.id, user.id, idempotencyKey, JSON.stringify(summary), nowIso()]));
+      (await flagSuspicious(user.id, character.id, 'local_import_review', summary));
+      (await audit('user', user.id, 'character.local_import', 'character', character.id, summary, ip));
+      (await notify(user.id, character.id, 'local_import_done',
+        `Save local importado: ${summary.typemons_imported} Typemon, ${prismas} Prismas virtuais.`, summary));
+    }));
+    return { status: 201, body: { duplicate: false, summary } };
+  }
+
+  // ----- notificações gerais -----
+  async function handleNotificationsGeneral(req, url) {
+    const { user } = (await authenticate(req));
+    const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const onlyUnread = url.searchParams.get('unread') === '1';
+    const rows = onlyUnread
+      ? (await db.all(`SELECT * FROM notifications WHERE user_id = ? AND read_at IS NULL
+          ORDER BY created_at DESC, id DESC LIMIT ?`, [user.id, limit]))
+      : (await db.all(`SELECT * FROM notifications WHERE user_id = ?
+          ORDER BY created_at DESC, id DESC LIMIT ?`, [user.id, limit]));
+    const unread = (await db.get(
+      'SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL', [user.id])).n;
+    return {
+      status: 200,
+      body: {
+        unread,
+        notifications: rows.map((r) => ({
+          id: r.id, type: r.type, message: r.message,
+          details: parseJsonSafe(r.details_json, {}),
+          read: Boolean(r.read_at), created_at: r.created_at,
+        })),
+      },
+    };
+  }
+
+  async function handleNotificationReadAll(req) {
+    const { user } = (await authenticate(req));
+    (await db.run('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL',
+      [nowIso(), user.id]));
+    return { status: 200, body: { ok: true, unread: 0 } };
+  }
+
+  // ----- Market preço fixo (escrow + taxa 5% Prismas virtuais) -----
+  async function expireMarketListings(ip) {
+    const expired = (await db.all(
+      "SELECT id FROM market_listings WHERE status = 'active' AND expires_at <= ? LIMIT 100", [nowIso()]));
+    for (const { id } of expired) {
+      try {
+        (await db.transaction(async () => {
+          const listing = (await db.get('SELECT * FROM market_listings WHERE id = ?', [id]));
+          if (!listing || listing.status !== 'active' || listing.expires_at > nowIso()) return;
+          const updated = (await db.run(`UPDATE market_listings
+            SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'active'`, [nowIso(), id]));
+          if (updated.changes === 0) return;
+          if (listing.asset_type === 'item' && listing.item_id) {
+            (await applyInventoryDelta(listing.seller_character_id, listing.item_id, listing.quantity));
+          }
+          (await notify(listing.seller_user_id, listing.seller_character_id, 'market_expired',
+            'Anúncio do Market expirou; o ativo foi devolvido.', { listing_id: id }));
+          (await audit('system', null, 'market.expire', 'market_listing', id, {}, ip));
+        }));
+      } catch (err) {
+        if (config.logger) config.logger(`market expire ${id} falhou: ${redactSecrets(err && err.message)}`);
+      }
+    }
+  }
+
+  async function publicListing(row, viewerUserId) {
+    return {
+      id: row.id, asset_type: row.asset_type,
+      snapshot: parseJsonSafe(row.snapshot_json, {}),
+      price: row.price, currency: 'prismas',
+      fee_percent: limitOf('marketFeePercent', 5),
+      status: row.status,
+      seller_username: (await usernameOf(row.seller_user_id)),
+      seller_character_name: (await characterName(row.seller_character_id)),
+      is_seller: Boolean(viewerUserId && row.seller_user_id === viewerUserId),
+      fee_amount: row.fee_amount, seller_proceeds: row.seller_proceeds,
+      expires_at: row.expires_at, created_at: row.created_at, sold_at: row.sold_at,
+      ...(row.typemon_id ? { typemon_id: row.typemon_id } : {}),
+      ...(row.item_id ? { item_id: row.item_id, quantity: row.quantity } : {}),
+    };
+  }
+
+  async function handleCreateListing(req, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    (await expireMarketListings(ip));
+    const character = (await ownedCharacter(user.id, body.character_id || body.seller_character_id || ''));
+    if (!['typemon', 'item'].includes(body.asset_type)) {
+      throw badRequest('invalid_asset_type', "asset_type deve ser 'typemon' ou 'item'.");
+    }
+    if (!Number.isInteger(body.price) || body.price <= 0 || body.price > limitOf('maxMarketPrice', 10000000)) {
+      throw badRequest('invalid_price', 'price inteiro positivo dentro do limite.');
+    }
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    rateLimiter.check(`market-create:${user.id}`, { max: 30, windowMs: 60 * 60 * 1000 });
+    const hours = Number.isInteger(body.duration_hours)
+      ? Math.max(1, Math.min(24 * 14, body.duration_hours))
+      : limitOf('defaultMarketDurationHours', 72);
+    const result = (await db.transaction(async () => {
+      if (idempotencyKey) {
+        const existing = (await db.get(`SELECT * FROM market_listings
+          WHERE seller_character_id = ? AND idempotency_key = ?`, [character.id, idempotencyKey]));
+        if (existing) return { listing: existing, duplicate: true };
+      }
+      const active = (await db.get(`SELECT COUNT(*) AS n FROM market_listings
+        WHERE seller_character_id = ? AND status = 'active'`, [character.id])).n;
+      if (active >= limitOf('maxActiveMarketListingsPerCharacter', 10)) {
+        throw new ApiError(429, 'market_limit', 'Limite de anúncios ativos no Market atingido.');
+      }
+      let typemonId = null; let itemId = null; let quantity = null; let snapshot;
+      if (body.asset_type === 'typemon') {
+        const typemon = (await requireTradableTypemon(character.id, body.typemon_id || ''));
+        typemonId = typemon.id;
+        snapshot = { asset_type: 'typemon', ...typemonSnapshot(typemon) };
+      } else {
+        if (typeof body.item_id !== 'string' || !ITEM_ID_RE.test(body.item_id)) {
+          throw badRequest('invalid_item_id', 'item_id inválido.');
+        }
+        if (!Number.isInteger(body.quantity) || body.quantity <= 0 || body.quantity > 10000) {
+          throw badRequest('invalid_quantity', 'quantity inválida.');
+        }
+        itemId = body.item_id; quantity = body.quantity;
+        (await applyInventoryDelta(character.id, itemId, -quantity)); // escrow
+        snapshot = { asset_type: 'item', item_id: itemId, quantity };
+      }
+      const row = {
+        id: security.newId(), seller_user_id: user.id, seller_character_id: character.id,
+        asset_type: body.asset_type, typemon_id: typemonId, item_id: itemId, quantity,
+        snapshot_json: JSON.stringify(snapshot), price: body.price, status: 'active',
+        idempotency_key: idempotencyKey,
+        expires_at: new Date(Date.now() + hours * 3600 * 1000).toISOString(),
+        created_at: nowIso(), updated_at: nowIso(),
+      };
+      try {
+        (await db.run(`INSERT INTO market_listings
+          (id, seller_user_id, seller_character_id, asset_type, typemon_id, item_id, quantity,
+           snapshot_json, price, status, idempotency_key, expires_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+        [row.id, row.seller_user_id, row.seller_character_id, row.asset_type, row.typemon_id,
+          row.item_id, row.quantity, row.snapshot_json, row.price, row.idempotency_key,
+          row.expires_at, row.created_at, row.updated_at]));
+      } catch (err) {
+        if (/UNIQUE constraint/i.test(err.message)) {
+          throw new ApiError(409, 'asset_listed', 'Ativo já está anunciado.');
+        }
+        throw err;
+      }
+      (await audit('user', user.id, 'market.create', 'market_listing', row.id,
+        { asset_type: row.asset_type, price: row.price }, ip));
+      return { listing: (await db.get('SELECT * FROM market_listings WHERE id = ?', [row.id])), duplicate: false };
+    }));
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: { listing: (await publicListing(result.listing, user.id)), duplicate: result.duplicate },
+    };
+  }
+
+  async function handleListListings(req, url, ip) {
+    const { user } = (await authenticate(req));
+    (await expireMarketListings(ip));
+    const status = url.searchParams.get('status') || 'active';
+    if (!['active', 'sold', 'cancelled', 'expired', 'all'].includes(status)) {
+      throw badRequest('invalid_status', 'status inválido.');
+    }
+    const mine = url.searchParams.get('mine') === '1';
+    const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    let rows = status === 'all'
+      ? (await db.all('SELECT * FROM market_listings ORDER BY created_at DESC LIMIT ?', [limit]))
+      : (await db.all('SELECT * FROM market_listings WHERE status = ? ORDER BY price ASC, created_at ASC LIMIT ?', [status, limit]));
+    if (mine) rows = rows.filter((r) => r.seller_user_id === user.id || r.buyer_user_id === user.id);
+    const assetType = url.searchParams.get('asset_type');
+    if (assetType) rows = rows.filter((r) => r.asset_type === assetType);
+    return { status: 200, body: { listings: await Promise.all(rows.map((r) => publicListing(r, user.id))) } };
+  }
+
+  async function handleBuyListing(req, listingId, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    (await expireMarketListings(ip));
+    const character = (await ownedCharacter(user.id, body.character_id || body.buyer_character_id || ''));
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    rateLimiter.check(`market-buy:${user.id}`, { max: 60, windowMs: 60 * 60 * 1000 });
+    const result = (await db.transaction(async () => {
+      const listing = (await db.get('SELECT * FROM market_listings WHERE id = ?', [listingId]));
+      if (!listing) throw notFound('Anúncio');
+      if (listing.status === 'sold' && idempotencyKey
+        && listing.buy_idempotency_key === idempotencyKey
+        && listing.buyer_character_id === character.id) {
+        return { listing, duplicate: true, balance: (await walletBalance(character.id, 'prismas')) };
+      }
+      if (listing.status !== 'active' || listing.expires_at <= nowIso()) {
+        throw new ApiError(409, 'listing_closed', 'Anúncio já não está ativo.');
+      }
+      if (listing.seller_user_id === user.id) {
+        throw new ApiError(403, 'own_listing', 'Não pode comprar o seu próprio anúncio.');
+      }
+      const fee = Math.floor((listing.price * limitOf('marketFeePercent', 5)) / 100);
+      const proceeds = listing.price - fee;
+      const updated = (await db.run(`UPDATE market_listings
+        SET status = 'sold', buyer_user_id = ?, buyer_character_id = ?,
+            fee_amount = ?, seller_proceeds = ?, buy_idempotency_key = ?,
+            sold_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'active'`,
+      [user.id, character.id, fee, proceeds, idempotencyKey, nowIso(), nowIso(), listing.id]));
+      if (updated.changes === 0) throw new ApiError(409, 'listing_closed', 'Anúncio já vendido.');
+      const applied = (await applyWalletDelta(character.id, 'prismas', -listing.price,
+        'market_buy', `market:${listing.id}:buy:${character.id}`));
+      if (proceeds > 0) {
+        (await applyWalletDelta(listing.seller_character_id, 'prismas', proceeds,
+          'market_sale', `market:${listing.id}:seller-proceeds`));
+      }
+      if (fee > 0) {
+        (await db.run(`INSERT OR IGNORE INTO treasury_ledger
+          (id, currency, amount, reason, auction_id, listing_id, idempotency_key, created_at)
+          VALUES (?, 'prismas', ?, 'market_fee', NULL, ?, ?, ?)`,
+        [security.newId(), fee, listing.id, `market:${listing.id}:fee`, nowIso()]));
+      }
+      if (listing.asset_type === 'typemon' && listing.typemon_id) {
+        const moved = (await db.run(
+          'UPDATE typemon_instances SET character_id = ?, updated_at = ? WHERE id = ? AND character_id = ?',
+          [character.id, nowIso(), listing.typemon_id, listing.seller_character_id]));
+        if (moved.changes === 0) throw new ApiError(409, 'asset_unavailable', 'Typemon já não está com o vendedor.');
+      } else if (listing.asset_type === 'item' && listing.item_id) {
+        (await applyInventoryDelta(character.id, listing.item_id, listing.quantity));
+      }
+      (await notify(listing.seller_user_id, listing.seller_character_id, 'market_sold',
+        `Market: vendido por ${listing.price} Prismas (taxa ${fee}, líquido ${proceeds}).`,
+        { listing_id: listing.id, price: listing.price, fee_amount: fee }));
+      (await notify(user.id, character.id, 'market_bought',
+        `Market: compra concluída por ${listing.price} Prismas.`, { listing_id: listing.id }));
+      (await audit('user', user.id, 'market.buy', 'market_listing', listing.id,
+        { price: listing.price, fee_amount: fee, seller_user_id: listing.seller_user_id }, ip));
+      return {
+        listing: (await db.get('SELECT * FROM market_listings WHERE id = ?', [listing.id])),
+        duplicate: false, balance: applied.balance,
+      };
+    }));
+    return {
+      status: 200,
+      body: {
+        listing: (await publicListing(result.listing, user.id)),
+        balance: result.balance, duplicate: result.duplicate,
+      },
+    };
+  }
+
+  async function handleCancelListing(req, listingId, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body || {});
+    const result = (await db.transaction(async () => {
+      const listing = (await db.get('SELECT * FROM market_listings WHERE id = ?', [listingId]));
+      if (!listing || listing.seller_user_id !== user.id) throw notFound('Anúncio');
+      if (listing.status !== 'active') throw new ApiError(409, 'listing_closed', 'Anúncio já não está ativo.');
+      const updated = (await db.run(`UPDATE market_listings
+        SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'`, [nowIso(), listing.id]));
+      if (updated.changes === 0) throw new ApiError(409, 'listing_closed', 'Anúncio já não está ativo.');
+      if (listing.asset_type === 'item' && listing.item_id) {
+        (await applyInventoryDelta(listing.seller_character_id, listing.item_id, listing.quantity));
+      }
+      (await notify(user.id, listing.seller_character_id, 'market_cancelled',
+        'Anúncio do Market cancelado; o ativo foi devolvido.', { listing_id: listing.id }));
+      (await audit('user', user.id, 'market.cancel', 'market_listing', listing.id, {}, ip));
+      return (await db.get('SELECT * FROM market_listings WHERE id = ?', [listing.id]));
+    }));
+    return { status: 200, body: { listing: (await publicListing(result, user.id)) } };
+  }
+
+  // ----- trocas com dupla confirmação -----
+  async function expireTrades(ip) {
+    const expired = (await db.all(
+      "SELECT id FROM trades WHERE status IN ('proposed','accepted') AND expires_at <= ? LIMIT 100", [nowIso()]));
+    for (const { id } of expired) {
+      try {
+        (await db.transaction(async () => {
+          const trade = (await db.get('SELECT * FROM trades WHERE id = ?', [id]));
+          if (!trade || !['proposed', 'accepted'].includes(trade.status) || trade.expires_at > nowIso()) return;
+          (await refundTradeEscrow(trade));
+          (await db.run("UPDATE trades SET status = 'expired', updated_at = ? WHERE id = ?", [nowIso(), id]));
+          (await notify(trade.initiator_user_id, trade.initiator_character_id, 'trade_expired',
+            'Troca expirou; escrow devolvido.', { trade_id: id }));
+          (await notify(trade.target_user_id, trade.target_character_id, 'trade_expired',
+            'Troca expirou; escrow devolvido.', { trade_id: id }));
+          (await audit('system', null, 'trade.expire', 'trade', id, {}, ip));
+        }));
+      } catch (err) {
+        if (config.logger) config.logger(`trade expire ${id} falhou: ${redactSecrets(err && err.message)}`);
+      }
+    }
+  }
+
+  async function refundTradeEscrow(trade) {
+    if (trade.initiator_escrow > 0) {
+      (await applyWalletDelta(trade.initiator_character_id, 'prismas', trade.initiator_escrow,
+        'trade_refund', `trade:${trade.id}:initiator-refund`));
+    }
+    if (trade.target_escrow > 0) {
+      (await applyWalletDelta(trade.target_character_id, 'prismas', trade.target_escrow,
+        'trade_refund', `trade:${trade.id}:target-refund`));
+    }
+    (await db.run('UPDATE trades SET initiator_escrow = 0, target_escrow = 0 WHERE id = ?', [trade.id]));
+  }
+
+  async function publicTrade(row, viewerUserId) {
+    const snap = async (typemonId) => {
+      if (!typemonId) return null;
+      const t = (await db.get('SELECT * FROM typemon_instances WHERE id = ?', [typemonId]));
+      return t ? { id: t.id, ...typemonSnapshot(t) } : { id: typemonId };
+    };
+    return {
+      id: row.id, status: row.status,
+      initiator_username: (await usernameOf(row.initiator_user_id)),
+      initiator_character_name: (await characterName(row.initiator_character_id)),
+      target_username: (await usernameOf(row.target_user_id)),
+      target_character_name: (await characterName(row.target_character_id)),
+      is_initiator: viewerUserId === row.initiator_user_id,
+      is_target: viewerUserId === row.target_user_id,
+      offer_typemon: (await snap(row.offer_typemon_id)),
+      offer_prismas: row.offer_prismas,
+      request_typemon: (await snap(row.request_typemon_id)),
+      request_prismas: row.request_prismas,
+      initiator_confirmed: row.initiator_confirmed === 1,
+      target_confirmed: row.target_confirmed === 1,
+      expires_at: row.expires_at, completed_at: row.completed_at,
+      created_at: row.created_at, updated_at: row.updated_at,
+    };
+  }
+
+  async function handleCreateTrade(req, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    (await expireTrades(ip));
+    const character = (await ownedCharacter(user.id, body.character_id || ''));
+    const targetCharacter = (await db.get('SELECT * FROM characters WHERE id = ?',
+      [body.target_character_id || '']));
+    if (!targetCharacter) throw notFound('Personagem alvo');
+    if (targetCharacter.user_id === user.id) {
+      throw badRequest('own_trade', 'Não pode trocar consigo próprio.');
+    }
+    const offerPrismas = body.offer_prismas ?? 0;
+    const requestPrismas = body.request_prismas ?? 0;
+    for (const [label, value] of [['offer_prismas', offerPrismas], ['request_prismas', requestPrismas]]) {
+      if (!Number.isInteger(value) || value < 0 || value > limitOf('maxTradePrismas', 1000000)) {
+        throw badRequest('invalid_prismas', `${label} fora dos limites.`);
+      }
+    }
+    if (!body.offer_typemon_id && offerPrismas === 0) {
+      throw badRequest('empty_offer', 'Ofereça um Typemon verificado e/ou Prismas.');
+    }
+    if (!body.request_typemon_id && requestPrismas === 0) {
+      throw badRequest('empty_request', 'Peça um Typemon verificado e/ou Prismas.');
+    }
+    if (offerPrismas > (await walletBalance(character.id, 'prismas'))) {
+      throw new ApiError(422, 'insufficient_balance', 'Saldo insuficiente para a oferta.');
+    }
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    rateLimiter.check(`trade-create:${user.id}`, { max: 20, windowMs: 60 * 60 * 1000 });
+    const result = (await db.transaction(async () => {
+      if (idempotencyKey) {
+        const existing = (await db.get(`SELECT * FROM trades
+          WHERE initiator_character_id = ? AND idempotency_key = ?`, [character.id, idempotencyKey]));
+        if (existing) return { trade: existing, duplicate: true };
+      }
+      const active = (await db.get(`SELECT COUNT(*) AS n FROM trades
+        WHERE initiator_character_id = ? AND status IN ('proposed','accepted')`, [character.id])).n;
+      if (active >= limitOf('maxActiveTradesPerCharacter', 5)) {
+        throw new ApiError(429, 'trade_limit', 'Limite de trocas ativas atingido.');
+      }
+      if (body.offer_typemon_id) (await requireTradableTypemon(character.id, body.offer_typemon_id));
+      if (body.request_typemon_id) {
+        const wanted = (await db.get('SELECT * FROM typemon_instances WHERE id = ? AND character_id = ?',
+          [body.request_typemon_id, targetCharacter.id]));
+        if (!wanted) throw notFound('Typemon pedido');
+        if (wanted.verified !== 1) {
+          throw new ApiError(422, 'typemon_unverified', 'Typemon pedido não é verificado.');
+        }
+        if ((await activeTradeForTypemon(wanted.id)) || (await activeAuctionForTypemon(wanted.id))
+          || (await activeMarketForTypemon(wanted.id))) {
+          throw new ApiError(409, 'typemon_busy', 'Typemon pedido já está ocupado.');
+        }
+      }
+      const row = {
+        id: security.newId(), initiator_user_id: user.id, initiator_character_id: character.id,
+        target_user_id: targetCharacter.user_id, target_character_id: targetCharacter.id,
+        offer_typemon_id: body.offer_typemon_id || null, offer_prismas: offerPrismas,
+        request_typemon_id: body.request_typemon_id || null, request_prismas: requestPrismas,
+        status: 'proposed', idempotency_key: idempotencyKey,
+        expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+        created_at: nowIso(), updated_at: nowIso(),
+      };
+      (await db.run(`INSERT INTO trades
+        (id, initiator_user_id, initiator_character_id, target_user_id, target_character_id,
+         offer_typemon_id, offer_prismas, request_typemon_id, request_prismas, status,
+         idempotency_key, expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?)`,
+      [row.id, row.initiator_user_id, row.initiator_character_id, row.target_user_id,
+        row.target_character_id, row.offer_typemon_id, row.offer_prismas,
+        row.request_typemon_id, row.request_prismas, row.idempotency_key,
+        row.expires_at, row.created_at, row.updated_at]));
+      (await notify(targetCharacter.user_id, targetCharacter.id, 'trade_proposed',
+        `${character.name} propôs uma troca. Reveja e confirme dos dois lados.`, { trade_id: row.id }));
+      (await audit('user', user.id, 'trade.create', 'trade', row.id,
+        { target_character_id: targetCharacter.id }, ip));
+      return { trade: (await db.get('SELECT * FROM trades WHERE id = ?', [row.id])), duplicate: false };
+    }));
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: { trade: (await publicTrade(result.trade, user.id)), duplicate: result.duplicate },
+    };
+  }
+
+  async function handleListTrades(req, ip) {
+    const { user } = (await authenticate(req));
+    (await expireTrades(ip));
+    const rows = (await db.all(`SELECT * FROM trades
+      WHERE initiator_user_id = ? OR target_user_id = ?
+      ORDER BY created_at DESC LIMIT 50`, [user.id, user.id]));
+    return { status: 200, body: { trades: await Promise.all(rows.map((r) => publicTrade(r, user.id))) } };
+  }
+
+  async function handleTradeAction(req, tradeId, action, ip) {
+    const { user } = (await authenticate(req));
+    (await expireTrades(ip));
+    const result = (await db.transaction(async () => {
+      const trade = (await db.get('SELECT * FROM trades WHERE id = ?', [tradeId]));
+      if (!trade || (trade.initiator_user_id !== user.id && trade.target_user_id !== user.id)) {
+        throw notFound('Troca');
+      }
+      const isInitiator = trade.initiator_user_id === user.id;
+      if (action === 'accept') {
+        if (isInitiator) throw new ApiError(403, 'own_trade', 'Quem propõe não aceita a própria troca.');
+        if (trade.status !== 'proposed') throw new ApiError(409, 'trade_closed', 'Troca já não está proposta.');
+        (await db.run("UPDATE trades SET status = 'accepted', updated_at = ? WHERE id = ?", [nowIso(), trade.id]));
+        (await notify(trade.initiator_user_id, trade.initiator_character_id, 'trade_accepted',
+          'Troca aceite. Falta a confirmação dos dois lados.', { trade_id: trade.id }));
+      } else if (action === 'decline') {
+        if (isInitiator) throw new ApiError(403, 'own_trade', 'Use cancelar para retirar a proposta.');
+        if (!['proposed', 'accepted'].includes(trade.status)) throw new ApiError(409, 'trade_closed', 'Troca fechada.');
+        (await refundTradeEscrow(trade));
+        (await db.run("UPDATE trades SET status = 'declined', updated_at = ? WHERE id = ?", [nowIso(), trade.id]));
+        (await notify(trade.initiator_user_id, trade.initiator_character_id, 'trade_declined',
+          'Troca recusada; escrow devolvido.', { trade_id: trade.id }));
+      } else if (action === 'cancel') {
+        if (!['proposed', 'accepted'].includes(trade.status)) throw new ApiError(409, 'trade_closed', 'Troca fechada.');
+        (await refundTradeEscrow(trade));
+        (await db.run("UPDATE trades SET status = 'cancelled', updated_at = ? WHERE id = ?", [nowIso(), trade.id]));
+        const other = isInitiator ? trade.target_user_id : trade.initiator_user_id;
+        const otherChar = isInitiator ? trade.target_character_id : trade.initiator_character_id;
+        (await notify(other, otherChar, 'trade_cancelled', 'Troca cancelada; escrow devolvido.', { trade_id: trade.id }));
+      } else if (action === 'confirm') {
+        if (trade.status !== 'accepted') {
+          throw new ApiError(409, 'trade_not_accepted',
+            'A troca precisa de aceite do alvo antes das confirmações.');
+        }
+        // Escrow dos Prismas de quem confirma (uma vez; repetir é no-op).
+        if (isInitiator && trade.initiator_confirmed !== 1) {
+          if (trade.offer_prismas > 0) {
+            (await applyWalletDelta(trade.initiator_character_id, 'prismas', -trade.offer_prismas,
+              'trade_escrow', `trade:${trade.id}:initiator-escrow`));
+          }
+          (await db.run(`UPDATE trades SET initiator_confirmed = 1, initiator_escrow = ?, updated_at = ?
+            WHERE id = ?`, [trade.offer_prismas, nowIso(), trade.id]));
+        }
+        if (!isInitiator && trade.target_confirmed !== 1) {
+          if (trade.request_prismas > 0) {
+            (await applyWalletDelta(trade.target_character_id, 'prismas', -trade.request_prismas,
+              'trade_escrow', `trade:${trade.id}:target-escrow`));
+          }
+          (await db.run(`UPDATE trades SET target_confirmed = 1, target_escrow = ?, updated_at = ?
+            WHERE id = ?`, [trade.request_prismas, nowIso(), trade.id]));
+        }
+        const fresh = (await db.get('SELECT * FROM trades WHERE id = ?', [trade.id]));
+        if (fresh.initiator_confirmed === 1 && fresh.target_confirmed === 1) {
+          // Execução atómica: revalidar posse antes de mover qualquer ativo.
+          if (fresh.offer_typemon_id) {
+            const moved = (await db.run(
+              'UPDATE typemon_instances SET character_id = ?, updated_at = ? WHERE id = ? AND character_id = ?',
+              [fresh.target_character_id, nowIso(), fresh.offer_typemon_id, fresh.initiator_character_id]));
+            if (moved.changes === 0) throw new ApiError(409, 'asset_unavailable', 'Typemon oferecido já não está disponível.');
+          }
+          if (fresh.request_typemon_id) {
+            const moved = (await db.run(
+              'UPDATE typemon_instances SET character_id = ?, updated_at = ? WHERE id = ? AND character_id = ?',
+              [fresh.initiator_character_id, nowIso(), fresh.request_typemon_id, fresh.target_character_id]));
+            if (moved.changes === 0) throw new ApiError(409, 'asset_unavailable', 'Typemon pedido já não está disponível.');
+          }
+          if (fresh.initiator_escrow > 0) {
+            (await applyWalletDelta(fresh.target_character_id, 'prismas', fresh.initiator_escrow,
+              'trade_receive', `trade:${fresh.id}:target-receive`));
+          }
+          if (fresh.target_escrow > 0) {
+            (await applyWalletDelta(fresh.initiator_character_id, 'prismas', fresh.target_escrow,
+              'trade_receive', `trade:${fresh.id}:initiator-receive`));
+          }
+          (await db.run(`UPDATE trades SET status = 'completed', initiator_escrow = 0,
+            target_escrow = 0, completed_at = ?, updated_at = ? WHERE id = ?`,
+          [nowIso(), nowIso(), fresh.id]));
+          (await notify(fresh.initiator_user_id, fresh.initiator_character_id, 'trade_completed',
+            'Troca concluída com dupla confirmação.', { trade_id: fresh.id }));
+          (await notify(fresh.target_user_id, fresh.target_character_id, 'trade_completed',
+            'Troca concluída com dupla confirmação.', { trade_id: fresh.id }));
+          (await audit('system', user.id, 'trade.complete', 'trade', fresh.id, {}, ip));
+        } else {
+          const other = isInitiator ? trade.target_user_id : trade.initiator_user_id;
+          const otherChar = isInitiator ? trade.target_character_id : trade.initiator_character_id;
+          (await notify(other, otherChar, 'trade_confirmed_one_side',
+            'Um lado confirmou a troca. Falta a sua confirmação.', { trade_id: trade.id }));
+        }
+      }
+      (await audit('user', user.id, `trade.${action}`, 'trade', trade.id, {}, ip));
+      return (await db.get('SELECT * FROM trades WHERE id = ?', [trade.id]));
+    }));
+    return { status: 200, body: { trade: (await publicTrade(result, user.id)) } };
+  }
+
+  // ----- PvP amigável autoritativo (sem Prismas: sem farm) -----
+  function typemonPower(t) {
+    const stage = (catalog.SPECIES[t.species_id] || {}).stage || 1;
+    const mult = catalog.RANK_MULT[t.rank || 'B'] || 1;
+    return Math.round((30 + stage * 22) * mult * (0.55 + t.level * 0.09) * (t.shiny ? 1.05 : 1));
+  }
+
+  async function teamForPvp(characterId) {
+    const rows = (await db.all(
+      'SELECT * FROM typemon_instances WHERE character_id = ? ORDER BY level DESC LIMIT 20', [characterId]));
+    return rows.map((t) => ({ row: t, power: typemonPower(t) }))
+      .sort((a, b) => b.power - a.power).slice(0, 3);
+  }
+
+  function simulatePvp(teamA, teamB, seedText) {
+    let seed = 0;
+    for (const ch of seedText) seed = ((seed * 31) + ch.charCodeAt(0)) >>> 0;
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const fighters = (team, side) => team.map((f) => ({
+      side, species_id: f.row.species_id, level: f.row.level,
+      rank: f.row.rank || 'B', power: f.power, hp: f.power * 10,
+    }));
+    const a = fighters(teamA, 'challenger');
+    const b = fighters(teamB, 'opponent');
+    const log = [];
+    let ia = 0; let ib = 0; let turn = 0;
+    while (ia < a.length && ib < b.length && turn < 60) {
+      turn += 1;
+      const first = a[ia].power >= b[ib].power ? [a[ia], b[ib]] : [b[ib], a[ia]];
+      for (const [attacker, defender] of [first, [first[1], first[0]]]) {
+        if (defender.hp <= 0 || attacker.hp <= 0) continue;
+        const crit = rand() < 0.1;
+        const damage = Math.max(1, Math.round(attacker.power * (0.32 + rand() * 0.22) * (crit ? 1.6 : 1)));
+        defender.hp -= damage;
+        log.push({
+          turn, attacker_side: attacker.side, attacker: attacker.species_id,
+          defender: defender.species_id, damage, crit,
+          defender_hp: Math.max(0, defender.hp),
+        });
+        if (defender.hp <= 0) {
+          log.push({ turn, fainted_side: defender.side, fainted: defender.species_id });
+          if (defender.side === 'challenger') ia += 1; else ib += 1;
+          break;
+        }
+      }
+    }
+    const winnerSide = ia >= a.length ? 'opponent' : 'challenger';
+    return { winnerSide, log: log.slice(0, 80) };
+  }
+
+  async function publicPvp(row, viewerUserId) {
+    const ratingOf = async (characterId) => {
+      const r = (await db.get('SELECT * FROM pvp_ratings WHERE character_id = ?', [characterId]));
+      return r ? { rating: r.rating, wins: r.wins, losses: r.losses } : { rating: 1000, wins: 0, losses: 0 };
+    };
+    return {
+      id: row.id, status: row.status,
+      challenger_username: (await usernameOf(row.challenger_user_id)),
+      challenger_character_name: (await characterName(row.challenger_character_id)),
+      opponent_username: (await usernameOf(row.opponent_user_id)),
+      opponent_character_name: (await characterName(row.opponent_character_id)),
+      is_challenger: viewerUserId === row.challenger_user_id,
+      is_opponent: viewerUserId === row.opponent_user_id,
+      winner_character_id: row.winner_character_id,
+      i_won: row.winner_character_id
+        ? ((viewerUserId === row.challenger_user_id && row.winner_character_id === row.challenger_character_id)
+          || (viewerUserId === row.opponent_user_id && row.winner_character_id === row.opponent_character_id))
+        : null,
+      log: parseJsonSafe(row.log_json, []),
+      challenger_rating: (await ratingOf(row.challenger_character_id)),
+      opponent_rating: (await ratingOf(row.opponent_character_id)),
+      expires_at: row.expires_at, resolved_at: row.resolved_at, created_at: row.created_at,
+    };
+  }
+
+  async function expirePvp(ip) {
+    const expired = (await db.all(
+      "SELECT id FROM pvp_matches WHERE status = 'pending' AND expires_at <= ? LIMIT 100", [nowIso()]));
+    for (const { id } of expired) {
+      (await db.run("UPDATE pvp_matches SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'",
+        [nowIso(), id]));
+      (await audit('system', null, 'pvp.expire', 'pvp_match', id, {}, ip));
+    }
+  }
+
+  async function handleCreatePvp(req, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    (await expirePvp(ip));
+    const character = (await ownedCharacter(user.id, body.character_id || ''));
+    const opponent = (await db.get('SELECT * FROM characters WHERE id = ?',
+      [body.opponent_character_id || '']));
+    if (!opponent) throw notFound('Personagem adversário');
+    if (opponent.user_id === user.id) throw badRequest('own_pvp', 'Não pode desafiar a si próprio.');
+    if ((await teamForPvp(character.id)).length === 0) {
+      throw new ApiError(422, 'empty_team', 'Precisa de pelo menos 1 Typemon registado para PvP.');
+    }
+    if ((await teamForPvp(opponent.id)).length === 0) {
+      throw new ApiError(422, 'opponent_empty_team', 'Adversário sem Typemon registados.');
+    }
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    rateLimiter.check(`pvp-create:${user.id}`, { max: 20, windowMs: 60 * 60 * 1000 });
+    const result = (await db.transaction(async () => {
+      if (idempotencyKey) {
+        const existing = (await db.get(`SELECT * FROM pvp_matches
+          WHERE challenger_character_id = ? AND idempotency_key = ?`, [character.id, idempotencyKey]));
+        if (existing) return { match: existing, duplicate: true };
+      }
+      const row = {
+        id: security.newId(), challenger_user_id: user.id, challenger_character_id: character.id,
+        opponent_user_id: opponent.user_id, opponent_character_id: opponent.id,
+        status: 'pending', idempotency_key: idempotencyKey,
+        expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+        created_at: nowIso(), updated_at: nowIso(),
+      };
+      (await db.run(`INSERT INTO pvp_matches
+        (id, challenger_user_id, challenger_character_id, opponent_user_id, opponent_character_id,
+         status, idempotency_key, expires_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+      [row.id, row.challenger_user_id, row.challenger_character_id, row.opponent_user_id,
+        row.opponent_character_id, row.idempotency_key, row.expires_at, row.created_at, row.updated_at]));
+      (await notify(opponent.user_id, opponent.id, 'pvp_challenge',
+        `${character.name} desafiou-o para PvP amigável (sem Prismas).`, { match_id: row.id }));
+      (await audit('user', user.id, 'pvp.create', 'pvp_match', row.id,
+        { opponent_character_id: opponent.id }, ip));
+      return { match: (await db.get('SELECT * FROM pvp_matches WHERE id = ?', [row.id])), duplicate: false };
+    }));
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: { match: (await publicPvp(result.match, user.id)), duplicate: result.duplicate },
+    };
+  }
+
+  async function handleListPvp(req, ip) {
+    const { user } = (await authenticate(req));
+    (await expirePvp(ip));
+    const rows = (await db.all(`SELECT * FROM pvp_matches
+      WHERE challenger_user_id = ? OR opponent_user_id = ?
+      ORDER BY created_at DESC LIMIT 50`, [user.id, user.id]));
+    return { status: 200, body: { matches: await Promise.all(rows.map((r) => publicPvp(r, user.id))) } };
+  }
+
+  async function handlePvpAction(req, matchId, action, ip) {
+    const { user } = (await authenticate(req));
+    (await expirePvp(ip));
+    const result = (await db.transaction(async () => {
+      const match = (await db.get('SELECT * FROM pvp_matches WHERE id = ?', [matchId]));
+      if (!match || (match.challenger_user_id !== user.id && match.opponent_user_id !== user.id)) {
+        throw notFound('Desafio PvP');
+      }
+      if (match.status !== 'pending') {
+        if (action === 'accept' && match.status === 'resolved') return match; // idempotente
+        throw new ApiError(409, 'pvp_closed', 'Desafio já fechado.');
+      }
+      if (action === 'decline') {
+        if (match.opponent_user_id !== user.id) throw new ApiError(403, 'not_opponent', 'Só o desafiado recusa.');
+        (await db.run("UPDATE pvp_matches SET status = 'declined', updated_at = ? WHERE id = ?", [nowIso(), match.id]));
+        (await notify(match.challenger_user_id, match.challenger_character_id, 'pvp_declined',
+          'Desafio PvP recusado.', { match_id: match.id }));
+      } else if (action === 'cancel') {
+        if (match.challenger_user_id !== user.id) throw new ApiError(403, 'not_challenger', 'Só quem desafiou cancela.');
+        (await db.run("UPDATE pvp_matches SET status = 'cancelled', updated_at = ? WHERE id = ?", [nowIso(), match.id]));
+      } else if (action === 'accept') {
+        if (match.opponent_user_id !== user.id) throw new ApiError(403, 'not_opponent', 'Só o desafiado aceita.');
+        const teamA = (await teamForPvp(match.challenger_character_id));
+        const teamB = (await teamForPvp(match.opponent_character_id));
+        if (teamA.length === 0 || teamB.length === 0) {
+          throw new ApiError(422, 'empty_team', 'Um dos lados ficou sem Typemon.');
+        }
+        const seed = security.newId();
+        const { winnerSide, log } = simulatePvp(teamA, teamB, seed);
+        const winnerChar = winnerSide === 'challenger'
+          ? match.challenger_character_id : match.opponent_character_id;
+        const loserChar = winnerSide === 'challenger'
+          ? match.opponent_character_id : match.challenger_character_id;
+        // Anti-farm de rating: máximo 3 jogos com rating/dia entre o mesmo par.
+        const dayStart = `${nowIso().slice(0, 10)}T00:00:00.000Z`;
+        const pairToday = (await db.get(`SELECT COUNT(*) AS n FROM pvp_matches
+          WHERE status = 'resolved' AND resolved_at >= ?
+            AND ((challenger_character_id = ? AND opponent_character_id = ?)
+              OR (challenger_character_id = ? AND opponent_character_id = ?))`,
+        [dayStart, match.challenger_character_id, match.opponent_character_id,
+          match.opponent_character_id, match.challenger_character_id])).n;
+        const ratingDelta = pairToday >= 3 ? 0 : 16;
+        (await db.run(`UPDATE pvp_matches SET status = 'resolved', winner_character_id = ?,
+          seed = ?, log_json = ?, resolved_at = ?, updated_at = ? WHERE id = ?`,
+        [winnerChar, seed, JSON.stringify(log), nowIso(), nowIso(), match.id]));
+        for (const [charId, delta, win] of [[winnerChar, ratingDelta, 1], [loserChar, -ratingDelta, 0]]) {
+          (await db.run(`INSERT INTO pvp_ratings (character_id, rating, wins, losses, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (character_id) DO UPDATE SET
+              rating = MAX(100, pvp_ratings.rating + ?),
+              wins = pvp_ratings.wins + ?, losses = pvp_ratings.losses + ?,
+              updated_at = excluded.updated_at`,
+          [charId, 1000 + delta, win, 1 - win, nowIso(), delta, win, 1 - win]));
+        }
+        (await notify(match.challenger_user_id, match.challenger_character_id, 'pvp_resolved',
+          winnerSide === 'challenger' ? 'Venceu o PvP amigável!' : 'PvP amigável terminado: derrota.',
+          { match_id: match.id, rating_delta: ratingDelta }));
+        (await notify(match.opponent_user_id, match.opponent_character_id, 'pvp_resolved',
+          winnerSide === 'opponent' ? 'Venceu o PvP amigável!' : 'PvP amigável terminado: derrota.',
+          { match_id: match.id, rating_delta: ratingDelta }));
+        (await audit('system', user.id, 'pvp.resolve', 'pvp_match', match.id,
+          { winner_character_id: winnerChar, rating_delta: ratingDelta }, ip));
+      }
+      (await audit('user', user.id, `pvp.${action}`, 'pvp_match', match.id, {}, ip));
+      return (await db.get('SELECT * FROM pvp_matches WHERE id = ?', [match.id]));
+    }));
+    return { status: 200, body: { match: (await publicPvp(result, user.id)) } };
+  }
+
+  // ----- resumo online + admin 0.21 -----
+  async function handleMeOnline(req, ip) {
+    const { user } = (await authenticate(req));
+    (await expireTrades(ip)); (await expirePvp(ip)); (await expireMarketListings(ip));
+    const unread = (await db.get(
+      'SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL', [user.id])).n;
+    const pendingTrades = (await db.get(`SELECT COUNT(*) AS n FROM trades
+      WHERE status IN ('proposed','accepted') AND (initiator_user_id = ? OR target_user_id = ?)`,
+    [user.id, user.id])).n;
+    const pendingPvp = (await db.get(`SELECT COUNT(*) AS n FROM pvp_matches
+      WHERE status = 'pending' AND opponent_user_id = ?`, [user.id])).n;
+    const cutoff = new Date(Date.now() - limitOf('presenceTtlSeconds', 90) * 1000).toISOString();
+    const online = (await db.get('SELECT COUNT(*) AS n FROM presence WHERE last_seen_at > ?', [cutoff])).n;
+    return {
+      status: 200,
+      body: {
+        server_id: 'galatico', server_name: config.serverName, online,
+        unread_notifications: unread, pending_trades: pendingTrades,
+        pending_pvp_challenges: pendingPvp, payments_enabled: false,
+      },
+    };
+  }
+
+  async function handleAdminChat(req, action, body, ip, targetId) {
+    requireAdmin(req);
+    requireObject(body || {});
+    if (action === 'reports') {
+      const rows = (await db.all(`SELECT r.*, m.body AS message_body, m.user_id AS author_user_id
+        FROM chat_reports r JOIN chat_messages m ON m.id = r.message_id
+        WHERE r.status = 'open' ORDER BY r.created_at DESC LIMIT 100`, []));
+      return {
+        status: 200,
+        body: {
+          reports: rows.map((r) => ({
+            id: r.id, message_id: r.message_id, message_body: r.message_body,
+            author_user_id: r.author_user_id, reporter_user_id: r.reporter_user_id,
+            reason: r.reason, created_at: r.created_at,
+          })),
+        },
+      };
+    }
+    if (action === 'delete-message') {
+      const updated = (await db.run(
+        "UPDATE chat_messages SET status = 'deleted' WHERE id = ?", [targetId]));
+      if (updated.changes === 0) throw notFound('Mensagem');
+      (await db.run("UPDATE chat_reports SET status = 'resolved' WHERE message_id = ?", [targetId]));
+      (await audit('admin', null, 'admin.chat_delete', 'chat_message', targetId, {}, ip));
+      return { status: 200, body: { ok: true } };
+    }
+    if (action === 'mute' || action === 'unmute') {
+      const target = (await db.get('SELECT id FROM users WHERE id = ?', [targetId]));
+      if (!target) throw notFound('Usuário');
+      if (action === 'mute') {
+        const hours = Number.isInteger(body.hours) ? Math.max(1, Math.min(24 * 30, body.hours)) : 24;
+        (await db.run(`INSERT INTO chat_mutes (user_id, reason, expires_at, created_at, created_by)
+          VALUES (?, ?, ?, ?, 'admin')
+          ON CONFLICT (user_id) DO UPDATE SET reason = excluded.reason,
+            expires_at = excluded.expires_at, created_at = excluded.created_at`,
+        [targetId, String(body.reason || '').slice(0, 200),
+          new Date(Date.now() + hours * 3600 * 1000).toISOString(), nowIso()]));
+      } else {
+        (await db.run('DELETE FROM chat_mutes WHERE user_id = ?', [targetId]));
+      }
+      (await audit('admin', null, `admin.chat_${action}`, 'user', targetId, {}, ip));
+      return { status: 200, body: { ok: true, muted: action === 'mute' } };
+    }
+    if (action === 'verify-typemon') {
+      const updated = (await db.run(
+        "UPDATE typemon_instances SET verified = 1, origin = 'admin_verified', updated_at = ? WHERE id = ?",
+        [nowIso(), targetId]));
+      if (updated.changes === 0) throw notFound('Typemon');
+      (await audit('admin', null, 'admin.typemon_verify', 'typemon', targetId, {}, ip));
+      return { status: 200, body: { ok: true, verified: true } };
+    }
+    if (action === 'treasury') {
+      const rows = (await db.all(`SELECT reason, currency, COALESCE(SUM(amount),0) AS total, COUNT(*) AS n
+        FROM treasury_ledger GROUP BY reason, currency ORDER BY reason`, []));
+      return { status: 200, body: { treasury: rows, payments_enabled: false } };
+    }
+    throw notFound('Rota admin');
+  }
+
+
+  // ----- privacidade/RGPD 0.22: exportar e apagar a conta -----
+  // Exportação = portabilidade (sem password_hash nem hashes de sessão).
+  // Apagamento = anonimização irreversível dos dados pessoais + remoção
+  // de presença/chat/notificações/sessões e do save_state; registos de
+  // economia/auditoria ficam pseudonimizados (integridade do beta),
+  // sem nome/e-mail. Bloqueia com economia ativa em aberto.
+  async function handleDataExport(req, ip) {
+    const { user } = (await authenticate(req));
+    const characters = await db.all(
+      'SELECT * FROM characters WHERE user_id = ? ORDER BY created_at', [user.id]);
+    const charIds = characters.map((c) => c.id);
+    const placeholders = charIds.map(() => '?').join(',') || "''";
+    const typemons = charIds.length ? await db.all(`SELECT * FROM typemon_instances
+      WHERE character_id IN (${placeholders}) ORDER BY created_at`, charIds) : [];
+    const inventory = charIds.length ? await db.all(
+      `SELECT character_id, item_id, quantity, updated_at FROM inventory
+       WHERE character_id IN (${placeholders}) ORDER BY item_id`, charIds) : [];
+    const wallet = charIds.length ? await db.all(
+      `SELECT character_id, currency, amount, balance_after, reason, created_at
+       FROM wallet_ledger WHERE character_id IN (${placeholders})
+       ORDER BY created_at DESC LIMIT 1000`, charIds) : [];
+    const rewards = await db.all(
+      'SELECT * FROM rewards WHERE user_id = ? ORDER BY created_at DESC', [user.id]);
+    const notifications = await db.all(
+      `SELECT type, message, created_at, read_at FROM notifications
+       WHERE user_id = ? ORDER BY created_at DESC LIMIT 500`, [user.id]);
+    const chat = await db.all(
+      `SELECT body, status, created_at FROM chat_messages
+       WHERE user_id = ? ORDER BY created_at DESC LIMIT 500`, [user.id]);
+    const grants = await db.all(
+      `SELECT product_id, source, resulting_expires_at, founder_serial, created_at
+       FROM entitlement_grants WHERE user_id = ? ORDER BY created_at`, [user.id]);
+    await audit('user', user.id, 'privacy.data_export', 'user', user.id, {}, ip);
+    return {
+      status: 200,
+      body: {
+        formato: 'typemon-online-dados-servidor-v1',
+        versao: VERSION,
+        exportado_em: nowIso(),
+        nota: 'Sem palavra-passe, sem hashes de sessão/token, sem dados de pagamento (não há dinheiro real).',
+        user: publicUser(user),
+        characters: characters.map((row) => publicCharacter(row)),
+        typemons: typemons.map(publicTypemon),
+        inventory, wallet_ledger: wallet,
+        rewards: rewards.map(publicReward),
+        notifications, chat_messages: chat, entitlement_grants: grants,
+      },
+    };
+  }
+
+  async function handleDeleteAccount(req, body, ip) {
+    const { user } = (await authenticate(req));
+    requireObject(body);
+    if (body.confirm !== 'APAGAR') {
+      throw badRequest('confirm_required',
+        'Envie confirm: "APAGAR" para apagar a conta.');
+    }
+    const ok = typeof body.password === 'string'
+      && await security.verifyPassword(body.password, user.password_hash);
+    if (!ok) throw unauthorized('invalid_credentials', 'Senha incorreta.');
+    const active = (await db.get(`SELECT
+      (SELECT COUNT(*) FROM market_listings WHERE seller_user_id = ? AND status = 'active')
+      + (SELECT COUNT(*) FROM auctions WHERE seller_user_id = ? AND status = 'active')
+      + (SELECT COUNT(*) FROM trades WHERE status IN ('proposed','accepted')
+           AND (initiator_user_id = ? OR target_user_id = ?))
+      + (SELECT COUNT(*) FROM pvp_matches WHERE status = 'pending'
+           AND (challenger_user_id = ? OR opponent_user_id = ?)) AS n`,
+    [user.id, user.id, user.id, user.id, user.id, user.id])).n;
+    if (Number(active) > 0) {
+      throw new ApiError(409, 'active_economy',
+        'Cancele/conclua anúncios, leilões, trocas e PvP pendentes antes de apagar a conta.');
+    }
+    const suffix = crypto.randomBytes(6).toString('hex');
+    const anonHash = await security.hashPassword(crypto.randomBytes(32).toString('hex'));
+    await db.transaction(async () => {
+      await db.run('DELETE FROM sessions WHERE user_id = ?', [user.id]);
+      await db.run('DELETE FROM presence WHERE user_id = ?', [user.id]);
+      await db.run('DELETE FROM chat_reports WHERE reporter_user_id = ?', [user.id]);
+      await db.run('DELETE FROM chat_messages WHERE user_id = ?', [user.id]);
+      await db.run('DELETE FROM chat_blocks WHERE blocker_user_id = ? OR blocked_user_id = ?',
+        [user.id, user.id]);
+      await db.run('DELETE FROM chat_mutes WHERE user_id = ?', [user.id]);
+      await db.run('DELETE FROM notifications WHERE user_id = ?', [user.id]);
+      await db.run(`UPDATE characters SET name = 'Treinador apagado',
+        save_state_json = '{}', updated_at = ? WHERE user_id = ?`, [nowIso(), user.id]);
+      await db.run(`UPDATE users SET username = ?, email = ?, password_hash = ?,
+        status = 'banned', updated_at = ? /* anonimizado; CHECK antigo só aceita active/banned */, last_login_at = NULL WHERE id = ?`,
+      [`apagado-${suffix}`, `apagado-${suffix}@invalid`, anonHash, nowIso(), user.id]);
+      await audit('system', user.id, 'privacy.account_deleted', 'user', user.id, {}, ip);
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true, deleted: true,
+        nota: 'Dados pessoais anonimizados e sessões/chat/presença removidos. Registos de economia/auditoria ficam pseudonimizados, sem nome nem e-mail.',
+      },
+    };
+  }
+
+
   // ---------- roteamento ----------
 
   async function route(req, url, body, ip) {
     const method = req.method;
     let seg = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+
+    // 0.25.0 estado público de lançamento (sem segredos/PII): a página
+    // oficial e o cliente mostram isto; URL só se configurada pelo Renan.
+    if (method === 'GET' && url.pathname === '/api/status') {
+      let online = 0;
+      try {
+        const cutoff = new Date(Date.now() - ((config.limits && config.limits.presenceTtlSeconds) || 90) * 1000).toISOString();
+        online = (await db.get('SELECT COUNT(*) AS n FROM presence WHERE last_seen_at > ?', [cutoff])).n;
+      } catch { online = 0; }
+      return { status: 200, body: {
+        status: config.maintenanceMode ? 'maintenance' : 'ok',
+        version: VERSION, time: nowIso(),
+        server_id: config.serverId, server_name: config.serverName,
+        online, payments_enabled: false,
+        maintenance: Boolean(config.maintenanceMode),
+        public_site_url: config.publicSiteUrl || null,
+        topidle: { configured: Boolean(config.topidle && config.topidle.webhookSecret),
+          game_id_configured: Boolean(config.topidle && config.topidle.gameId) },
+        capture: { official_encounters: true,
+          note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
+      } };
+    }
 
     if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
       try {
@@ -2307,9 +4016,18 @@ function createApp(config) {
         return { status: 503, body: { status: 'error', version: VERSION, time: nowIso(),
           server_id: config.serverId, server_name: config.serverName } };
       }
+      let online = 0;
+      try {
+        const cutoff = new Date(Date.now() - ((config.limits && config.limits.presenceTtlSeconds) || 90) * 1000).toISOString();
+        online = (await db.get('SELECT COUNT(*) AS n FROM presence WHERE last_seen_at > ?', [cutoff])).n;
+      } catch { online = 0; }
       return { status: 200, body: { status: 'ok', version: VERSION, time: nowIso(),
         server_id: config.serverId, server_name: config.serverName,
-        database: db.kind, servers: config.servers } };
+        database: db.kind, payments_enabled: false,
+        maintenance: Boolean(config.maintenanceMode),
+        uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
+        servers: config.servers.map((srv) => srv.id === config.serverId
+          ? { ...srv, status: 'online', online } : { ...srv, online: null }) } };
     }
 
     // Alias sem prefixo: /supremes == /api/supremes (idem entitlements/payments).
@@ -2317,7 +4035,21 @@ function createApp(config) {
       seg = ['api', ...seg];
     }
 
+    // 0.23.0 webhook TopIdle (assinado; sem sessão de jogador).
+    if (method === 'POST' && url.pathname === '/api/webhooks/topidle') {
+      return (await handleTopIdleWebhook(req, body, ip));
+    }
+
     if (seg[0] !== 'api') throw notFound('Rota');
+
+    // Manutenção (0.25.0): mutações de jogadores pausadas com erro claro;
+    // leitura, health/status, admin e webhook TopIdle continuam.
+    if (config.maintenanceMode && method !== 'GET'
+      && seg[1] !== 'admin' && seg[1] !== 'webhooks'
+      && !(seg[1] === 'auth' && seg[2] === 'logout')) {
+      throw new ApiError(503, 'maintenance',
+        'Servidor Galático em manutenção. O modo local continua disponível; tente de novo daqui a pouco.');
+    }
 
     // auth
     if (seg[1] === 'auth') {
@@ -2330,8 +4062,12 @@ function createApp(config) {
     }
 
     if (seg[1] === 'servers' && method === 'GET' && seg.length === 2) {
+      const cutoff = new Date(Date.now() - ((config.limits && config.limits.presenceTtlSeconds) || 90) * 1000).toISOString();
+      const online = (await db.get('SELECT COUNT(*) AS n FROM presence WHERE last_seen_at > ?', [cutoff])).n;
       return { status: 200, body: { server_id: config.serverId,
-        server_name: config.serverName, servers: config.servers } };
+        server_name: config.serverName,
+        servers: config.servers.map((srv) => srv.id === config.serverId
+          ? { ...srv, status: 'online', online } : { ...srv, online: null }) } };
     }
 
     if (seg[1] === 'me' && method === 'GET' && seg.length === 2) {
@@ -2341,8 +4077,17 @@ function createApp(config) {
       return { status: 200, body: { user: publicUser(user), characters } };
     }
 
+    if (seg[1] === 'me' && seg[2] === 'online' && method === 'GET' && seg.length === 3) {
+      return (await handleMeOnline(req, ip));
+    }
     if (seg[1] === 'me' && seg[2] === 'entitlements' && method === 'GET' && seg.length === 3) {
       return (await handleMyEntitlements(req, ip));
+    }
+    if (seg[1] === 'me' && seg[2] === 'data-export' && method === 'GET' && seg.length === 3) {
+      return (await handleDataExport(req, ip));
+    }
+    if (seg[1] === 'me' && seg[2] === 'delete-account' && method === 'POST' && seg.length === 3) {
+      return (await handleDeleteAccount(req, body, ip));
     }
 
     // personagens e sub-recursos
@@ -2403,6 +4148,15 @@ function createApp(config) {
       }
       if (seg.length === 5 && seg[3] === 'typemons' && method === 'PATCH') {
         return (await handleUpdateTypemon(req, characterId, seg[4], body, ip));
+      }
+      if (seg.length === 4 && seg[3] === 'encounters' && method === 'POST') {
+        return (await handleCreateEncounter(req, characterId, body, ip));
+      }
+      if (seg.length === 6 && seg[3] === 'encounters' && seg[5] === 'resolve' && method === 'POST') {
+        return (await handleResolveEncounter(req, characterId, seg[4], body, ip));
+      }
+      if (seg.length === 4 && seg[3] === 'import-local' && method === 'POST') {
+        return (await handleImportLocal(req, characterId, body, ip));
       }
       if (seg.length === 5 && seg[3] === 'typemons' && method === 'DELETE') {
         const { user } = (await authenticate(req));
@@ -2496,8 +4250,96 @@ function createApp(config) {
       throw notFound('Rota');
     }
 
+
+    // online real 0.21.0: presença, chat, PvP, trocas, Market, notificações
+    if (seg[1] === 'presence') {
+      if (seg.length === 3 && seg[2] === 'heartbeat' && method === 'POST') {
+        return (await handlePresenceHeartbeat(req, body));
+      }
+      if (seg.length === 2 && method === 'GET') return (await handlePresenceList(req));
+      throw notFound('Rota');
+    }
+    if (seg[1] === 'chat') {
+      if (seg.length === 3 && seg[2] === 'messages' && method === 'POST') {
+        return (await handleChatSend(req, body, ip));
+      }
+      if (seg.length === 3 && seg[2] === 'messages' && method === 'GET') {
+        return (await handleChatList(req, url));
+      }
+      if (seg.length === 5 && seg[2] === 'messages' && seg[4] === 'report' && method === 'POST') {
+        return (await handleChatReport(req, seg[3], body, ip));
+      }
+      if (seg.length === 3 && seg[2] === 'block' && method === 'POST') {
+        return (await handleChatBlock(req, body, false));
+      }
+      if (seg.length === 3 && seg[2] === 'unblock' && method === 'POST') {
+        return (await handleChatBlock(req, body, true));
+      }
+      throw notFound('Rota');
+    }
+    if (seg[1] === 'market') {
+      if (seg.length === 3 && seg[2] === 'listings' && method === 'GET') {
+        return (await handleListListings(req, url, ip));
+      }
+      if (seg.length === 3 && seg[2] === 'listings' && method === 'POST') {
+        return (await handleCreateListing(req, body, ip));
+      }
+      if (seg.length === 5 && seg[2] === 'listings' && seg[4] === 'buy' && method === 'POST') {
+        return (await handleBuyListing(req, seg[3], body, ip));
+      }
+      if (seg.length === 5 && seg[2] === 'listings' && seg[4] === 'cancel' && method === 'POST') {
+        return (await handleCancelListing(req, seg[3], body, ip));
+      }
+      throw notFound('Rota');
+    }
+    if (seg[1] === 'trades') {
+      if (seg.length === 2 && method === 'GET') return (await handleListTrades(req, ip));
+      if (seg.length === 2 && method === 'POST') return (await handleCreateTrade(req, body, ip));
+      if (seg.length === 4 && method === 'POST'
+        && ['accept', 'decline', 'cancel', 'confirm'].includes(seg[3])) {
+        return (await handleTradeAction(req, seg[2], seg[3], ip));
+      }
+      throw notFound('Rota');
+    }
+    if (seg[1] === 'pvp') {
+      if (seg.length === 3 && seg[2] === 'matches' && method === 'GET') {
+        return (await handleListPvp(req, ip));
+      }
+      if (seg.length === 3 && seg[2] === 'matches' && method === 'POST') {
+        return (await handleCreatePvp(req, body, ip));
+      }
+      if (seg.length === 5 && seg[2] === 'matches' && method === 'POST'
+        && ['accept', 'decline', 'cancel'].includes(seg[4])) {
+        return (await handlePvpAction(req, seg[3], seg[4], ip));
+      }
+      throw notFound('Rota');
+    }
+    if (seg[1] === 'notifications') {
+      if (seg.length === 2 && method === 'GET') return (await handleNotificationsGeneral(req, url));
+      if (seg.length === 3 && seg[2] === 'read-all' && method === 'POST') {
+        return (await handleNotificationReadAll(req));
+      }
+      if (seg.length === 4 && seg[3] === 'read' && method === 'POST') {
+        return (await handleMarkNotificationRead(req, seg[2]));
+      }
+      throw notFound('Rota');
+    }
+
     // administração
     if (seg[1] === 'admin') {
+      if (seg.length === 3 && seg[2] === 'metrics' && method === 'GET') {
+        requireAdmin(req);
+        return { status: 200, body: { version: VERSION,
+          uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
+          database: db.kind, maintenance: Boolean(config.maintenanceMode),
+          requests: metrics.requests, errors: metrics.errors,
+          avg_ms: metrics.requests ? Math.round(metrics.total_ms / metrics.requests) : 0,
+          max_ms: metrics.max_ms, by_route: metrics.by_route,
+          encounters_created: metrics.encounters_created,
+          capture_attempts: metrics.capture_attempts,
+          captures_official: metrics.captures_official,
+          supremes_claimed_official: metrics.supremes_claimed_official } };
+      }
       if (seg.length === 3 && seg[2] === 'users' && method === 'GET') {
         requireAdmin(req);
         const search = (url.searchParams.get('search') || '').trim();
@@ -2527,6 +4369,24 @@ function createApp(config) {
       }
       if (seg.length === 5 && seg[2] === 'users' && seg[4] === 'entitlements' && method === 'POST') {
         return (await handleAdminGrantEntitlement(req, body, ip, seg[3]));
+      }
+      if (seg.length === 4 && seg[2] === 'chat' && seg[3] === 'reports' && method === 'GET') {
+        return (await handleAdminChat(req, 'reports', body, ip, null));
+      }
+      if (seg.length === 6 && seg[2] === 'chat' && seg[3] === 'messages' && seg[5] === 'delete' && method === 'POST') {
+        return (await handleAdminChat(req, 'delete-message', body, ip, seg[4]));
+      }
+      if (seg.length === 5 && seg[2] === 'users' && seg[4] === 'mute' && method === 'POST') {
+        return (await handleAdminChat(req, 'mute', body, ip, seg[3]));
+      }
+      if (seg.length === 5 && seg[2] === 'users' && seg[4] === 'unmute' && method === 'POST') {
+        return (await handleAdminChat(req, 'unmute', body, ip, seg[3]));
+      }
+      if (seg.length === 5 && seg[2] === 'typemons' && seg[4] === 'verify' && method === 'POST') {
+        return (await handleAdminChat(req, 'verify-typemon', body, ip, seg[3]));
+      }
+      if (seg.length === 3 && seg[2] === 'treasury' && method === 'GET') {
+        return (await handleAdminChat(req, 'treasury', body, ip, null));
       }
       if (seg.length === 3 && seg[2] === 'flags' && method === 'GET') {
         requireAdmin(req);
@@ -2594,7 +4454,11 @@ function createApp(config) {
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': "default-src 'none'",
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+      'Cross-Origin-Resource-Policy': 'same-site',
+      ...(config.isProduction
+        ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
       ...(corsOrigin ? { 'Access-Control-Allow-Origin': corsOrigin } : {}),
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Admin-Token',
@@ -2652,7 +4516,9 @@ function createApp(config) {
           reject(new ApiError(413, 'body_too_large', 'Corpo do pedido demasiado grande.'));
           return;
         }
-        const text = Buffer.concat(chunks).toString('utf8').trim();
+        const rawText = Buffer.concat(chunks).toString('utf8');
+        req.rawBody = rawText; // assinatura TopIdle usa o corpo cru
+        const text = rawText.trim();
         if (!text) { resolve({}); return; }
         try {
           resolve(JSON.parse(text));
@@ -2665,7 +4531,7 @@ function createApp(config) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const startedAt = Date.now();
+    const reqStartedAt = Date.now();
     const ip = clientIp(req);
     let pathname = '/';
     try {
@@ -2674,6 +4540,11 @@ function createApp(config) {
       if (req.method === 'OPTIONS') {
         sendJson(req, res, 204, {});
         return;
+      }
+      // Limite global generoso por IP (anti-abuso/DDoS leve); rotas
+      // sensíveis têm limites próprios mais apertados.
+      if (!(req.method === 'GET' && (pathname === '/health' || pathname === '/api/health'))) {
+        rateLimiter.check(`global:${ip}`, { max: 600, windowMs: 60 * 1000 });
       }
       const body = await readBody(req);
       const isHealth = req.method === 'GET'
@@ -2698,8 +4569,9 @@ function createApp(config) {
         sendJson(req, res, 500, { error: { code: 'internal_error', message: 'Erro interno do servidor.' } });
       }
     } finally {
+      recordMetric(req.method, pathname, res.statusCode, Date.now() - reqStartedAt);
       if (config.logger) {
-        config.logger(`${req.method} ${pathname} ${res.statusCode} ${Date.now() - startedAt}ms`);
+        config.logger(`${req.method} ${pathname} ${res.statusCode} ${Date.now() - reqStartedAt}ms`);
       }
     }
   });
@@ -2715,6 +4587,9 @@ function createApp(config) {
     enqueue(async () => {
       try { await settleExpiredAuctions(null); } catch (err) {
         if (config.logger) config.logger(`auction settle falhou: ${redactSecrets(err && err.message)}`);
+      }
+      try { await expireMarketListings(null); await expireTrades(null); await expirePvp(null); } catch (err) {
+        if (config.logger) config.logger(`online expire falhou: ${redactSecrets(err && err.message)}`);
       }
       try { await expireVipEntitlements(null); } catch (err) {
         if (config.logger) config.logger(`vip expire falhou: ${redactSecrets(err && err.message)}`);

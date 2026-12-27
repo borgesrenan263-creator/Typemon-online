@@ -62,11 +62,29 @@ async function player(base, username, characterName, prismas = 0) {
 }
 
 async function fund(base, who, amount) {
-  const res = await req(base, 'POST', `/api/characters/${who.character.id}/wallet/delta`, {
-    token: who.token, body: { amount, reason: 'quest' },
+  // 0.21.0 anti-forja: financiamento de teste via recompensa admin + claim.
+  const created = await req(base, 'POST', '/api/admin/rewards', {
+    admin: ADMIN_TOKEN,
+    body: { user_id: who.user.id, reward_type: 'currency', amount },
   });
-  assert.equal(res.status, 200, JSON.stringify(res.json));
-  return res.json.balance;
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const claimed = await req(base, 'POST', `/api/rewards/${created.json.reward.id}/claim`, {
+    token: who.token, body: { character_id: who.character.id },
+  });
+  assert.equal(claimed.status, 200, JSON.stringify(claimed.json));
+  return balance(base, who);
+}
+
+async function grantItem(base, who, itemId, quantity) {
+  const created = await req(base, 'POST', '/api/admin/rewards', {
+    admin: ADMIN_TOKEN,
+    body: { user_id: who.user.id, reward_type: 'item', item_id: itemId, quantity },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const claimed = await req(base, 'POST', `/api/rewards/${created.json.reward.id}/claim`, {
+    token: who.token, body: { character_id: who.character.id },
+  });
+  assert.equal(claimed.status, 200, JSON.stringify(claimed.json));
 }
 
 async function balance(base, who) {
@@ -466,9 +484,7 @@ test('leilão de item: escrow de inventário, cancelamento sem lances e auto-lan
   try {
     const seller = await player(ctx.base, 'lojista', 'Lojista');
     const bia = await player(ctx.base, 'compradora', 'Compradora', 1000);
-    await req(ctx.base, 'POST', `/api/characters/${seller.character.id}/inventory/delta`, {
-      token: seller.token, body: { item_id: 'pocao', delta: 5 },
-    });
+    await grantItem(ctx.base, seller, 'pocao', 5);
 
     const created = await req(ctx.base, 'POST', '/api/auctions', {
       token: seller.token,
@@ -548,10 +564,18 @@ test('leilão de typemon: expiração sem lances devolve; com lance transfere', 
     const typemon = await req(ctx.base, 'POST',
       `/api/characters/${seller.character.id}/typemons`, {
         token: seller.token,
-        body: { species_id: 'folhito', nickname: 'Verde', level: 42, shiny: true, data: { hp: 120 } },
+        body: { species_id: 'brot3', nickname: 'Verde', level: 42, shiny: true, rank: 'S' },
       });
     assert.equal(typemon.status, 201);
     const typemonId = typemon.json.typemon.id;
+    // Não verificado não entra em leilão; admin verifica após revisão.
+    assert.equal((await req(ctx.base, 'POST', '/api/auctions', {
+      token: seller.token,
+      body: { character_id: seller.character.id, asset_type: 'typemon', typemon_id: typemonId, starting_price: 1000 },
+    })).status, 422);
+    assert.equal((await req(ctx.base, 'POST', `/api/admin/typemons/${typemonId}/verify`, {
+      admin: ADMIN_TOKEN, body: {},
+    })).status, 200);
 
     const created = await req(ctx.base, 'POST', '/api/auctions', {
       token: seller.token,
@@ -562,7 +586,8 @@ test('leilão de typemon: expiração sem lances devolve; com lance transfere', 
     });
     assert.equal(created.status, 201, JSON.stringify(created.json));
     assert.equal(created.json.auction.snapshot.level, 42);
-    assert.equal(created.json.auction.snapshot.specs.hp, 120);
+    assert.equal(created.json.auction.snapshot.rank, 'S');
+    assert.equal(created.json.auction.snapshot.verified, true);
     const auctionId = created.json.auction.id;
 
     // Listado: não apaga nem altera.
@@ -613,9 +638,7 @@ test('banimento e isolamento no leilão/supremos', async () => {
   try {
     const seller = await player(ctx.base, 'honesta', 'Honesta');
     const cheater = await player(ctx.base, 'batoteiro', 'Batoteiro', 5000);
-    await req(ctx.base, 'POST', `/api/characters/${seller.character.id}/inventory/delta`, {
-      token: seller.token, body: { item_id: 'bola-prisma', delta: 1 },
-    });
+    await grantItem(ctx.base, seller, 'bola-prisma', 1);
     const created = await req(ctx.base, 'POST', '/api/auctions', {
       token: seller.token,
       body: {

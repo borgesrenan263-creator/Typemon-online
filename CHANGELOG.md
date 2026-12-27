@@ -1,0 +1,69 @@
+# Changelog — Typemon Online
+
+Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
+backend avançam juntas; o save é sempre aditivo (instala por cima sem
+perder progresso). Sem dinheiro real em nenhuma versão.
+
+## [0.25.0] — Polimento de lançamento + Retenção sem FOMO
+- Auditoria início→fim (login/lobby/mundo/batalha/captura/menu/
+  economia/social/online/beta): textos PT-PT, lobby compactado,
+  barras de progresso legíveis, feedback/legendas.
+- Objetivos semanais calmos (entrega automática na virada), conquistas
+  permanentes, coleções com marcos, tutorial guiado pulável (6 passos)
+  e ajuda contextual (10 temas). Save v15 aditivo.
+- **Servidor Galático oficial LIVE** (Render + Neon):
+  https://typemon-online-server.onrender.com pré-preenchido no login,
+  campo editável e fallback local honesto ao limpar.
+- Kits TopIdle/Play 0.25 com capturas reais; site oficial sincronizado
+  com `apiUrl` oficial; README profissional do repositório.
+
+## [0.24.0] — Lançamento online pronto
+- Captura no mundo ligada ao encontro oficial do servidor (anti-forja,
+  tentativas idempotentes, Supremo com serial atómico, fallback local
+  honesto, caça automática segura). Save v14.
+- Página oficial web local pronta para hospedar; `/api/status`,
+  métricas só admin, modo manutenção, headers/CORS/rate limits,
+  checklist e runbook Render+Neon+TopIdle.
+
+## [0.23.0] — Temporada Prisma + TopIdle preparado
+- Redesenho das 8 espécies fracas; Temporada Prisma mensal sem FOMO;
+  clã local honesto e ranked local contra NPCs. Save v13.
+- Kit de listagem TopIdle e webhook de recompensa por voto
+  (HMAC, idempotente, prémio virtual), sem publicar.
+
+## [0.22.0] — Beta fechado + Qualidade
+- Feedback local exportável, telemetria só com consentimento,
+  privacidade/RGPD, exportar/apagar dados e conta, crash-safety do
+  save v12, APK/web ~26% mais leves, preparação Play Store local.
+
+## [0.21.0] — Backend/Online + Economia segura
+- API autoritativa anti-forja, carteira ledger, presença/chat/PvP/
+  trocas, Market/leilão escrow taxa 5% virtual, anti-snipe,
+  Postgres/SQLite, pacote Render/Neon.
+
+## [0.20.0] — Arte e espécies premium
+- Auditoria das 60 famílias/180 espécies, locomoção por família,
+  15 retratos únicos, 71 ícones de itens, 6 roupas.
+
+## [0.19.0] — Gameplay, batalha e caça
+- Efeitos secundários reais, combos de tipo, itens de batalha, iscas,
+  Brilho Prisma sem FOMO, Torre Prisma de 20 andares, balanceamento
+  simulado.
+
+## [0.18.0] — História, missões e NPCs
+- Campanha prólogo + 6 capítulos + Campeã, diárias/semanais sem FOMO,
+  rival recorrente, lore do Typelog para as 60 famílias.
+
+## [0.17.0] — Áudio vivo + Acessibilidade + Performance
+- Temas/ambientes por bioma, legendas, alto contraste, daltonismo,
+  texto escalável, qualidade adaptativa.
+
+## [0.16.0] — Assinatura viva dos 6 biomas
+## [0.15.0] — Cidade habitada + transições
+## [0.14.0] — Exploração Prisma (viagem rápida, segredos)
+## [0.13.0] — Mundo vivo (ambientes, clima, baús)
+## [0.12.0] — Menu uma-mão + leilão proporcional
+## [0.11.0] — VIP/Fundador pré-lançamento + servidor Galático
+## [0.10.0] — Habilidades e ultimates
+## [0.9.0] — Mundo/biomas/design, Supremos e leilão
+## [0.8.0] — Contas locais, economia e itens
