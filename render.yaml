@@ -1,4 +1,4 @@
-# Blueprint do Render — Typemon Online 0.32.0 (comunidade online real + lançamento) (backend + página oficial)
+# Blueprint do Render — Typemon Online 0.33.0 (GM/concierge seguro) (backend + página oficial)
 # Guia completo em português: docs/lancamento-online-0.24.md
 #
 # Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
@@ -45,6 +45,13 @@
 # /health -> 0.32.0, /api/community 200 e /api/status ->
 # community + online_community (clãs/ranked opt-in).
 # Guia: docs/comunidade-online-0.32.md
+# 0.33.0: às 19:36 WET o live ainda era 0.31.0; às 19:37 já era
+# 0.32.0 (uptime 30 s, Postgres, payments_enabled:false, online 0).
+# Confirmar painel Auto-Deploy=Yes/Branch=main/Root=server ou Manual
+# Deploy; confirmar /health -> 0.33.0, /api/status -> gm.panel/rbac +
+# announcements e abrir /admin (login GM com ADMIN_TOKEN bootstrap).
+# Moeda oficial BRL/R$; VIP teste 1 dia/1x; Fundador sem grátis.
+# Guia: docs/gm-concierge-0.33.md
 services:
   - type: web
     name: typemon-online-server

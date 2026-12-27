@@ -130,7 +130,7 @@ test('presença Galático: heartbeat, lista, localização validada, health/serv
     assert.equal(list.json.server_name, 'Galático');
     assert.ok(list.json.players.some((p) => p.character_name === 'Bia Online' && !p.is_me));
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.32.0');
+    assert.equal(health.json.version, '0.33.0');
     assert.equal(health.json.servers[0].online, 2);
     assert.equal(health.json.servers[1].status, 'coming_soon');
     assert.equal(health.json.servers[1].online, null); // sem população fictícia

@@ -7,7 +7,7 @@ biomas vivos, captura e evolui **180 espécies** em 60 famílias, vence
 ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 
 🌌 **Backend oficial LIVE:** https://typemon-online-server.onrender.com
-(`GET /health` · `GET /api/status` live **0.31.0** verificado a 2026-12-27 19:33 WET, comunidade viva ligada; 0.32.0 (comunidade online real: clãs + ranked opt-in) após o próximo push+redeploy)
+(`GET /health` · `GET /api/status` live **0.32.0** verificado a 2026-12-27 19:37 WET, clãs/ranked ligados, pagamentos desativados; 0.33.0 (painel GM/concierge, tickets/anúncios, BRL) após o próximo push+redeploy — painel em `/admin`)
 
 > **Sem dinheiro real.** Prismas são moeda virtual do jogo; compras,
 > vendas e pagamentos reais estão desativados. Arte, código, nomes e

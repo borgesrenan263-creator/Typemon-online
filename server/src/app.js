@@ -6,9 +6,11 @@ const security = require('./security');
 const supremes = require('./supremes');
 const entitlements = require('./entitlements');
 const catalog = require('./catalog');
+const gm = require('./gm');
+const gmPage = require('./gm_page');
 const crypto = require('node:crypto');
 
-const VERSION = '0.32.0';
+const VERSION = '0.33.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -238,15 +240,137 @@ function createApp(config) {
     return { user, session };
   }
 
-  function requireAdmin(req) {
-    if (!config.adminToken) {
-      throw new ApiError(503, 'admin_disabled',
-        'Área de administração desativada (TYPEMON_ADMIN_TOKEN não definido).');
-    }
+  // ----- 0.33.0 GM/Concierge: RBAC + sessões admin + auditoria -----
+  // Papéis/permissões em gm.js. Duas entradas: (1) utilizador admin com
+  // senha scrypt -> sessão admin separada (8h, só hash guardado);
+  // (2) ADMIN_TOKEN do ambiente como bootstrap owner (compatibilidade;
+  // nunca no cliente/repo). Jogador nunca é admin por ter sessão normal.
+  function gmActorView(actor) {
+    return {
+      id: actor.id, username: actor.name, role: actor.role,
+      role_label: gm.ROLE_LABELS[actor.role] || actor.role,
+      bootstrap: Boolean(actor.bootstrap),
+      permissions: gm.permissionsFor(actor.role),
+    };
+  }
+
+  async function adminBootstrapAvailable() {
+    if (config.adminToken) return true;
+    const row = await db.get(
+      "SELECT COUNT(*) AS n FROM admin_users WHERE status = 'active'", []);
+    return Number(row.n) > 0;
+  }
+
+  async function authenticateAdmin(req) {
     const provided = req.headers['x-admin-token'];
-    if (!security.secretEquals(provided, config.adminToken)) {
+    if (provided !== undefined && provided !== '') {
+      if (!config.adminToken) {
+        throw new ApiError(503, 'admin_disabled',
+          'Bootstrap desativado (TYPEMON_ADMIN_TOKEN não definido).');
+      }
+      if (security.secretEquals(provided, config.adminToken)) {
+        return { id: null, name: 'owner-bootstrap', role: 'owner', bootstrap: true, session_id: null };
+      }
       throw unauthorized('invalid_admin_token', 'Token de administração inválido.');
     }
+    const header = req.headers.authorization || '';
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    if (match) {
+      const session = await db.get('SELECT * FROM admin_sessions WHERE token_hash = ?',
+        [security.hashToken(match[1].trim())]);
+      if (session && !session.revoked_at && session.expires_at > nowIso()) {
+        let role = session.role;
+        if (session.admin_user_id) {
+          const adminUser = await db.get('SELECT * FROM admin_users WHERE id = ?',
+            [session.admin_user_id]);
+          if (!adminUser || adminUser.status !== 'active') {
+            throw unauthorized('admin_disabled_user', 'Conta admin desativada.');
+          }
+          role = adminUser.role; // papel fresco: despromoção vale já
+        }
+        await db.run('UPDATE admin_sessions SET last_seen_at = ? WHERE id = ?',
+          [nowIso(), session.id]);
+        return {
+          id: session.admin_user_id, name: session.username, role,
+          bootstrap: !session.admin_user_id, session_id: session.id,
+        };
+      }
+      throw unauthorized('invalid_admin_session', 'Sessão admin inválida ou expirada.');
+    }
+    if (!(await adminBootstrapAvailable())) {
+      throw new ApiError(503, 'admin_disabled',
+        'Área de administração desativada (sem TYPEMON_ADMIN_TOKEN nem utilizadores admin).');
+    }
+    throw unauthorized('admin_auth_required', 'Login admin necessário.');
+  }
+
+  /**
+   * Auditoria GM append-only com hash-chain (gm_audit_log). Deve ser
+   * chamada dentro da transação da mutação (junta-se a ela) para a
+   * ação e o registo serem atómicos. Sem endpoint de apagar/alterar.
+   * before/after são resumos seguros — nunca senhas/tokens/PII extra.
+   */
+  async function gmAudit(actor, action, targetType, targetId, options = {}, ip = null) {
+    return db.transaction(async () => {
+      await db.run(`INSERT OR IGNORE INTO gm_audit_head (id, last_seq, last_hash)
+        VALUES (1, 0, 'GENESIS')`, []);
+      const head = await db.get('SELECT * FROM gm_audit_head WHERE id = 1', []);
+      const seq = Number(head.last_seq) + 1;
+      const prevHash = head.last_hash;
+      const createdAt = nowIso();
+      const before = options.before || {};
+      const after = options.after || {};
+      const details = options.details || {};
+      const reason = String(options.reason || '').slice(0, 500);
+      const canonical = JSON.stringify([seq, actor.id || null, actor.name, actor.role,
+        action, targetType || null, targetId || null, reason, before, after,
+        details, ip || null, createdAt]);
+      const entryHash = crypto.createHash('sha256')
+        .update(`${prevHash}|${canonical}`, 'utf8').digest('hex');
+      const id = security.newId();
+      await db.run(`INSERT INTO gm_audit_log
+        (id, seq, actor_id, actor_name, actor_role, action, target_type, target_id,
+         reason, before_json, after_json, details_json, ip, prev_hash, entry_hash, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, seq, actor.id || null, actor.name, actor.role, action,
+        targetType || null, targetId || null, reason, JSON.stringify(before),
+        JSON.stringify(after), JSON.stringify(details), ip || null,
+        prevHash, entryHash, createdAt]);
+      await db.run('UPDATE gm_audit_head SET last_seq = ?, last_hash = ? WHERE id = 1',
+        [seq, entryHash]);
+      await audit('admin', actor.id, action, targetType, targetId,
+        { actor_name: actor.name, actor_role: actor.role, reason,
+          gm_seq: seq, gm_hash: entryHash.slice(0, 16), ...details }, ip);
+      return { id, seq, entry_hash: entryHash };
+    });
+  }
+
+  async function requireAdmin(req, permission, ip) {
+    const actor = await authenticateAdmin(req);
+    const clientIp = ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+    rateLimiter.check(`admin:${actor.name}:${clientIp}`,
+      req.method === 'GET' ? { max: 600, windowMs: 60 * 1000 }
+        : { max: 180, windowMs: 60 * 1000 });
+    if (permission && !gm.hasPermission(actor.role, permission)) {
+      await gmAudit(actor, 'admin.permission_denied', 'permission', permission,
+        { reason: 'papel sem permissão', details: { method: req.method } }, ip);
+      throw new ApiError(403, 'forbidden',
+        `Papel ${actor.role} não tem a permissão ${permission}.`);
+    }
+    return actor;
+  }
+
+  // Ações GM destrutivas/económicas: motivo + confirmação explícita.
+  function requireReasonConfirm(body) {
+    requireObject(body || {});
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    if (!reason) {
+      throw badRequest('reason_required', 'Motivo é obrigatório (fica na auditoria GM).');
+    }
+    if (body.confirm !== true) {
+      throw badRequest('confirm_required', 'Envie confirm: true para confirmar a ação GM.');
+    }
+    return reason;
   }
 
   async function ownedCharacter(userId, characterId) {
@@ -420,6 +544,11 @@ function createApp(config) {
       serial_label: supremes.serialLabel(row.serial, total),
       supply_limit: total,
       status: row.status,
+      gm_state: row.gm_state || (await (async () => {
+        const st = await db.get(
+          'SELECT state FROM gm_supreme_state WHERE instance_id = ?', [row.id]);
+        return st ? st.state : 'owned';
+      })()),
       owner_username: (await usernameOf(row.owner_user_id)),
       is_owner: Boolean(isOwner),
       created_at: row.created_at,
@@ -1452,6 +1581,12 @@ function createApp(config) {
       throw new ApiError(409, 'supreme_listed',
         'Exemplar está em leilão ativo e não pode ser transferido.');
     }
+    const gmState = await db.get(
+      'SELECT state FROM gm_supreme_state WHERE instance_id = ?', [instance.id]);
+    if (gmState && gmState.state === 'revoked') {
+      throw new ApiError(409, 'supreme_revoked',
+        'Exemplar revogado pela equipa GM; fala com o suporte (ticket no jogo).');
+    }
     const recipientCharacter = (await resolveRecipientCharacter(body));
     if (!recipientCharacter) throw notFound('Personagem destinatário');
     if (recipientCharacter.id === instance.owner_character_id) {
@@ -1585,6 +1720,12 @@ function createApp(config) {
         }
         if (instance.status !== 'owned' || (await activeAuctionForSupreme(instance.id))) {
           throw new ApiError(409, 'supreme_listed', 'Exemplar já está em leilão ativo.');
+        }
+        const gmState = await db.get(
+          'SELECT state FROM gm_supreme_state WHERE instance_id = ?', [instance.id]);
+        if (gmState && gmState.state === 'revoked') {
+          throw new ApiError(409, 'supreme_revoked',
+            'Exemplar revogado pela equipa GM não entra em leilão.');
         }
         supremeInstanceId = instance.id;
         const registry = (await db.get('SELECT * FROM supreme_registry WHERE variant_key = ?', [instance.variant_key]));
@@ -2171,10 +2312,18 @@ function createApp(config) {
     const vipRow = (await refreshVipExpiry(userId, ip));
     const founderRow = (await db.get(
       'SELECT * FROM founder_entitlements WHERE user_id = ?', [userId])) || null;
+    const trialGrant = await db.get(
+      `SELECT id, created_at FROM entitlement_grants
+       WHERE user_id = ? AND product_id = 'vip_trial_1'`, [userId]);
     return {
       payments_enabled: entitlements.PAYMENTS_ENABLED,
       vip: publicVip(vipRow),
       founder: publicFounder(founderRow),
+      // VIP teste: 1 dia, 1x por conta. Fundador: 0 dias grátis.
+      vip_trial: { duration_days: 1, once_per_account: true,
+        used: Boolean(trialGrant), used_at: trialGrant?.created_at || null,
+        available: !trialGrant && !publicVip(vipRow).active },
+      founder_trial_days: entitlements.FOUNDER_TRIAL_DAYS,
     };
   }
 
@@ -2195,8 +2344,80 @@ function createApp(config) {
       { payments_enabled: false });
   }
 
+  /**
+   * VIP teste grátis (regra Renan 19:46 WET): 1 dia, UMA vez por conta
+   * (trocar de personagem não renova), registado em entitlement_grants +
+   * auditoria. Fundador não tem caminho grátis. Pagamentos desligados.
+   */
+  async function handleVipTrial(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body || {});
+    let characterId = null;
+    if (body && body.character_id) {
+      characterId = (await ownedCharacter(user.id, body.character_id)).id;
+    }
+    const result = await db.transaction(async () => {
+      const used = await db.get(
+        `SELECT id FROM entitlement_grants
+         WHERE user_id = ? AND product_id = 'vip_trial_1'`, [user.id]);
+      if (used) {
+        throw new ApiError(409, 'vip_trial_already_used',
+          'VIP teste de 1 dia já foi usado nesta conta. '
+          + 'Depois do teste: VIP R$ 10/7 dias ou R$ 30/30 dias '
+          + 'quando o checkout oficial ativar.');
+      }
+      const current = await db.get(
+        'SELECT * FROM vip_entitlements WHERE user_id = ?', [user.id]);
+      const now = new Date(); const nowText = now.toISOString();
+      if (current && current.status === 'active'
+        && Date.parse(current.expires_at) > now.getTime()) {
+        throw new ApiError(409, 'vip_already_active',
+          'VIP já ativo: o teste de 1 dia não acumula nem renova.');
+      }
+      const expiresAt = new Date(now.getTime() + 86400 * 1000).toISOString();
+      const key = `vip-trial:${user.id}`;
+      if (current) {
+        await db.run(`UPDATE vip_entitlements SET character_id = ?,
+            product_id = 'vip_trial_1', status = 'active', starts_at = ?,
+            expires_at = ?, source = 'reward', external_ref = ?,
+            idempotency_key = ?, metadata_json = ?, updated_at = ?
+          WHERE id = ?`, [characterId, nowText, expiresAt, key, key,
+          JSON.stringify({ trial: true, once_per_account: true }),
+          nowText, current.id]);
+      } else {
+        await db.run(`INSERT INTO vip_entitlements
+          (id, user_id, character_id, product_id, status, starts_at,
+           expires_at, source, external_ref, idempotency_key, metadata_json,
+           created_at, updated_at)
+          VALUES (?, ?, ?, 'vip_trial_1', 'active', ?, ?, 'reward', ?, ?, ?,
+                  ?, ?)`, [security.newId(), user.id, characterId, nowText,
+          expiresAt, key, key,
+          JSON.stringify({ trial: true, once_per_account: true }),
+          nowText, nowText]);
+      }
+      const grantId = security.newId();
+      await db.run(`INSERT INTO entitlement_grants
+        (id, user_id, character_id, product_id, source, external_ref,
+         idempotency_key, duration_days, resulting_expires_at,
+         founder_serial, metadata_json, created_at)
+        VALUES (?, ?, ?, 'vip_trial_1', 'reward', ?, ?, 1, ?, NULL, ?, ?)`,
+        [grantId, user.id, characterId, key, key, expiresAt,
+         JSON.stringify({ trial: true, once_per_account: true }), nowText]);
+      await audit('user', user.id, 'entitlement.vip_trial', 'user', user.id,
+        { product_id: 'vip_trial_1', duration_days: 1,
+          expires_at: expiresAt, grant_id: grantId }, ip);
+      await notify(user.id, characterId, 'entitlement_granted',
+        `VIP teste de 1 dia ativado até ${expiresAt}.`,
+        { product_id: 'vip_trial_1' });
+      return expiresAt;
+    });
+    return { status: 201, body: { ok: true, product_id: 'vip_trial_1',
+      duration_days: 1, expires_at: result,
+      ...(await entitlementSummary(user.id, ip)) } };
+  }
+
   async function handleAdminGrantEntitlement(req, body, ip, pathUserId) {
-    requireAdmin(req);
+    const actor = await requireAdmin(req, 'entitlements.manage', ip);
     requireObject(body);
     const target = (await adminTargetUser(pathUserId || body.user_id));
     const product = entitlements.getProduct(body.product_id);
@@ -2252,8 +2473,9 @@ function createApp(config) {
     }
 
     if ((await activeBan(target.id))) {
-      (await audit('admin', null, 'entitlement.grant_blocked_banned', 'user', target.id,
-        { product_id: product.id, source }, ip));
+      await gmAudit(actor, 'entitlement.grant_blocked_banned', 'user', target.id,
+        { reason: String(body.reason || '').slice(0, 500),
+          details: { product_id: product.id, source } }, ip);
       throw new ApiError(403, 'account_banned',
         'Conta banida: concessão de entitlement bloqueada.');
     }
@@ -2339,11 +2561,13 @@ function createApp(config) {
       const action = product.kind === 'founder'
         ? 'entitlement.founder_grant'
         : (renewed ? 'entitlement.renew' : 'entitlement.grant');
-      (await audit('admin', null, action, 'user', target.id, {
-        product_id: product.id, source, character_id: characterId,
-        resulting_expires_at: resultingExpiresAt, founder_serial: founderSerial,
-        grant_id: grant.id,
-      }, ip));
+      await gmAudit(actor, action, 'user', target.id, {
+        reason: String(body.reason || 'concessão admin/teste').slice(0, 500),
+        after: { product_id: product.id, resulting_expires_at: resultingExpiresAt,
+          founder_serial: founderSerial },
+        details: { product_id: product.id, source, character_id: characterId, grant_id: grant.id,
+          payments_enabled: false },
+      }, ip);
       (await notify(target.id, characterId, 'entitlement_granted',
         product.kind === 'founder'
           ? `Pacote Fundador concedido (serial #${founderSerial}).`
@@ -2372,7 +2596,7 @@ function createApp(config) {
   }
 
   async function handleAdminListEntitlements(req, url, ip) {
-    requireAdmin(req);
+    await requireAdmin(req, 'entitlements.read', ip);
     const userId = url.searchParams.get('user_id');
     if (userId) {
       const target = (await adminTargetUser(userId));
@@ -2399,8 +2623,8 @@ function createApp(config) {
     return user;
   }
 
-  async function handleAdminBan(req, userId, body, ip) {
-    requireAdmin(req);
+  async function handleAdminBan(req, userId, body, ip, actorOverride) {
+    const actor = actorOverride || await requireAdmin(req, 'players.moderate', ip);
     const target = (await adminTargetUser(userId));
     requireObject(body || {});
     const reason = typeof body.reason === 'string' ? body.reason.slice(0, 500) : '';
@@ -2418,32 +2642,36 @@ function createApp(config) {
     const ban = (await db.transaction(async () => {
       const row = {
         id: security.newId(), user_id: target.id, reason,
-        created_by: 'admin', created_at: nowIso(), expires_at: expiresAt, revoked_at: null,
+        created_by: actor.name, created_at: nowIso(), expires_at: expiresAt, revoked_at: null,
       };
       (await db.run(`INSERT INTO bans (id, user_id, reason, created_by, created_at, expires_at, revoked_at)
-        VALUES (?, ?, ?, 'admin', ?, ?, NULL)`, [row.id, row.user_id, row.reason, row.created_at, row.expires_at]));
+        VALUES (?, ?, ?, ?, ?, ?, NULL)`, [row.id, row.user_id, row.reason, row.created_by, row.created_at, row.expires_at]));
       (await db.run("UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?", [nowIso(), target.id]));
       // Derruba sessões existentes na hora.
       (await db.run('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [nowIso(), target.id]));
-      (await audit('admin', null, 'admin.ban', 'user', target.id, { reason, expires_at: expiresAt }, ip));
+      await gmAudit(actor, 'admin.ban', 'user', target.id,
+        { reason, before: { status: target.status },
+          after: { status: 'banned', expires_at: expiresAt } }, ip);
       return row;
     }));
     return { status: 200, body: { ban, user: publicUser((await adminTargetUser(target.id))) } };
   }
 
-  async function handleAdminUnban(req, userId, ip) {
-    requireAdmin(req);
+  async function handleAdminUnban(req, userId, ip, body, actorOverride) {
+    const actor = actorOverride || await requireAdmin(req, 'players.moderate', ip);
     const target = (await adminTargetUser(userId));
     (await db.transaction(async () => {
       (await db.run('UPDATE bans SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [nowIso(), target.id]));
       (await db.run("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?", [nowIso(), target.id]));
-      (await audit('admin', null, 'admin.unban', 'user', target.id, {}, ip));
+      await gmAudit(actor, 'admin.unban', 'user', target.id,
+        { reason: String((body && body.reason) || '').slice(0, 500),
+          before: { status: target.status }, after: { status: 'active' } }, ip);
     }));
     return { status: 200, body: { user: publicUser((await adminTargetUser(target.id))) } };
   }
 
-  async function handleAdminFlag(req, userId, body, ip) {
-    requireAdmin(req);
+  async function handleAdminFlag(req, userId, body, ip, actorOverride) {
+    const actor = actorOverride || await requireAdmin(req, 'players.moderate', ip);
     const target = (await adminTargetUser(userId));
     requireObject(body);
     if (typeof body.flag_type !== 'string' || !body.flag_type.trim() || body.flag_type.length > 64) {
@@ -2461,21 +2689,22 @@ function createApp(config) {
       id: security.newId(), user_id: target.id, character_id: characterId,
       flag_type: body.flag_type.trim(), severity,
       details: isPlainObject(body.details) ? body.details : {},
-      created_by: 'admin', created_at: nowIso(), resolved_at: null,
+      created_by: actor.name, created_at: nowIso(), resolved_at: null,
     };
     (await db.transaction(async () => {
       (await db.run(`INSERT INTO flags
         (id, user_id, character_id, flag_type, severity, details_json, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'admin', ?)`, [flag.id, flag.user_id, flag.character_id, flag.flag_type, flag.severity,
-          JSON.stringify(flag.details), flag.created_at]));
-      (await audit('admin', null, 'admin.flag', 'user', target.id,
-        { flag_type: flag.flag_type, severity }, ip));
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [flag.id, flag.user_id, flag.character_id, flag.flag_type, flag.severity,
+          JSON.stringify(flag.details), actor.name, flag.created_at]));
+      await gmAudit(actor, 'admin.flag', 'user', target.id,
+        { reason: String(body.reason || flag.flag_type).slice(0, 500),
+          after: { flag_id: flag.id, flag_type: flag.flag_type, severity } }, ip);
     }));
     return { status: 201, body: { flag } };
   }
 
   async function handleAdminCreateReward(req, body, ip) {
-    requireAdmin(req);
+    const actor = await requireAdmin(req, 'rewards.grant', ip);
     requireObject(body);
     const target = (await adminTargetUser(body.user_id));
     const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
@@ -2498,7 +2727,8 @@ function createApp(config) {
         throw badRequest('invalid_currency', 'currency inválida.');
       }
       if (!Number.isInteger(body.amount) || body.amount <= 0
-        || body.amount > config.limits.maxWalletDelta) {
+        || body.amount > Math.min(config.limits.maxWalletDelta,
+          gm.PENDING_REWARD_LIMITS[actor.role] || 0)) {
         throw badRequest('invalid_amount', 'amount deve ser inteiro positivo dentro do limite.');
       }
       reward.currency = currency;
@@ -2520,11 +2750,14 @@ function createApp(config) {
       (await db.run(`INSERT INTO rewards
         (id, user_id, reward_type, currency, amount, item_id, quantity, reason,
          status, created_by, created_at, idempotency_key)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'admin', ?, ?)`, [reward.id, reward.user_id, reward.reward_type, reward.currency,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`, [reward.id, reward.user_id, reward.reward_type, reward.currency,
           reward.amount, reward.item_id, reward.quantity, reward.reason,
-          reward.created_at, idempotencyKey]));
-      (await audit('admin', null, 'admin.reward_create', 'reward', reward.id,
-        { user_id: target.id, reward_type: reward.reward_type }, ip));
+          actor.name, reward.created_at, idempotencyKey]));
+      await gmAudit(actor, 'admin.reward_create', 'reward', reward.id,
+        { reason: reward.reason,
+          after: { user_id: target.id, reward_type: reward.reward_type,
+            currency: reward.currency, amount: reward.amount,
+            item_id: reward.item_id, quantity: reward.quantity } }, ip);
     }));
     return { status: 201, body: { reward: publicReward(reward), duplicate: false } };
   }
@@ -3842,8 +4075,9 @@ function createApp(config) {
     };
   }
 
-  async function handleAdminChat(req, action, body, ip, targetId) {
-    requireAdmin(req);
+  async function handleAdminChat(req, action, body, ip, targetId, actorOverride) {
+    const actor = actorOverride || await requireAdmin(req,
+      action === 'treasury' ? 'metrics.read' : 'players.moderate', ip);
     requireObject(body || {});
     if (action === 'reports') {
       const rows = (await db.all(`SELECT r.*, m.body AS message_body, m.user_id AS author_user_id
@@ -3865,7 +4099,8 @@ function createApp(config) {
         "UPDATE chat_messages SET status = 'deleted' WHERE id = ?", [targetId]));
       if (updated.changes === 0) throw notFound('Mensagem');
       (await db.run("UPDATE chat_reports SET status = 'resolved' WHERE message_id = ?", [targetId]));
-      (await audit('admin', null, 'admin.chat_delete', 'chat_message', targetId, {}, ip));
+      await gmAudit(actor, 'admin.chat_delete', 'chat_message', targetId,
+        { reason: String(body.reason || '').slice(0, 500) }, ip);
       return { status: 200, body: { ok: true } };
     }
     if (action === 'mute' || action === 'unmute') {
@@ -3874,15 +4109,17 @@ function createApp(config) {
       if (action === 'mute') {
         const hours = Number.isInteger(body.hours) ? Math.max(1, Math.min(24 * 30, body.hours)) : 24;
         (await db.run(`INSERT INTO chat_mutes (user_id, reason, expires_at, created_at, created_by)
-          VALUES (?, ?, ?, ?, 'admin')
+          VALUES (?, ?, ?, ?, ?)
           ON CONFLICT (user_id) DO UPDATE SET reason = excluded.reason,
             expires_at = excluded.expires_at, created_at = excluded.created_at`,
         [targetId, String(body.reason || '').slice(0, 200),
-          new Date(Date.now() + hours * 3600 * 1000).toISOString(), nowIso()]));
+          new Date(Date.now() + hours * 3600 * 1000).toISOString(), nowIso(), actor.name]));
       } else {
         (await db.run('DELETE FROM chat_mutes WHERE user_id = ?', [targetId]));
       }
-      (await audit('admin', null, `admin.chat_${action}`, 'user', targetId, {}, ip));
+      await gmAudit(actor, `admin.chat_${action}`, 'user', targetId,
+        { reason: String(body.reason || '').slice(0, 500),
+          after: { muted: action === 'mute' } }, ip);
       return { status: 200, body: { ok: true, muted: action === 'mute' } };
     }
     if (action === 'verify-typemon') {
@@ -3890,7 +4127,9 @@ function createApp(config) {
         "UPDATE typemon_instances SET verified = 1, origin = 'admin_verified', updated_at = ? WHERE id = ?",
         [nowIso(), targetId]));
       if (updated.changes === 0) throw notFound('Typemon');
-      (await audit('admin', null, 'admin.typemon_verify', 'typemon', targetId, {}, ip));
+      await gmAudit(actor, 'admin.typemon_verify', 'typemon', targetId,
+        { reason: String(body.reason || '').slice(0, 500),
+          after: { verified: true } }, ip);
       return { status: 200, body: { ok: true, verified: true } };
     }
     if (action === 'treasury') {
@@ -3949,6 +4188,24 @@ function createApp(config) {
        FROM pvp_ratings r
        LEFT JOIN ranked_visibility v ON v.character_id = r.character_id
        WHERE r.character_id IN (${placeholders})`, charIds) : [];
+    // 0.33.0 GM: tickets do próprio + histórico de moderação sobre si
+    // (sem IP do admin nem dados de outros jogadores).
+    const supportTickets = await db.all(
+      'SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at', [user.id]);
+    const supportMessages = supportTickets.length ? await db.all(
+      `SELECT ticket_id, author_type, author_name, body, created_at
+       FROM support_ticket_messages
+       WHERE ticket_id IN (${supportTickets.map(() => '?').join(',')})
+       ORDER BY created_at`, supportTickets.map((t) => t.id)) : [];
+    const moderation = await db.all(
+      `SELECT seq, actor_name, actor_role, action, reason, created_at
+       FROM gm_audit_log WHERE target_id = ? ORDER BY seq`, [user.id]);
+    const userBans = await db.all(
+      `SELECT reason, created_by, created_at, expires_at, revoked_at
+       FROM bans WHERE user_id = ? ORDER BY created_at`, [user.id]);
+    const userFlags = await db.all(
+      `SELECT flag_type, severity, created_by, created_at, resolved_at
+       FROM flags WHERE user_id = ? ORDER BY created_at`, [user.id]);
     await audit('user', user.id, 'privacy.data_export', 'user', user.id, {}, ip);
     return {
       status: 200,
@@ -3965,6 +4222,14 @@ function createApp(config) {
         notifications, chat_messages: chat, entitlement_grants: grants,
         clan_memberships: clanMemberships, clan_messages: clanChat,
         ranked_online: ranked,
+        support_tickets: supportTickets.map((t) => ({
+          id: t.id, category: t.category, subject: t.subject, status: t.status,
+          created_at: t.created_at, updated_at: t.updated_at, closed_at: t.closed_at,
+          messages: supportMessages.filter((m) => m.ticket_id === t.id),
+        })),
+        moderation_history: moderation, bans: userBans, flags: userFlags,
+        nota_auditoria: 'Auditoria GM de moderação pode ser retida de forma '
+          + 'pseudonimizada após apagamento (integridade/anti-fraude), sem nome nem e-mail.',
       },
     };
   }
@@ -4002,6 +4267,11 @@ function createApp(config) {
         const membership = await membershipOf(own.id);
         if (membership) await removeClanMembership(membership, ip);
       }
+      // 0.33.0: tickets (texto pessoal) apagados; gm_audit_log fica
+      // pseudonimizado (target_id sem nome/e-mail) por integridade.
+      await db.run(`DELETE FROM support_ticket_messages WHERE ticket_id IN
+        (SELECT id FROM support_tickets WHERE user_id = ?)`, [user.id]);
+      await db.run('DELETE FROM support_tickets WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM clan_messages WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM ranked_visibility WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM sessions WHERE user_id = ?', [user.id]);
@@ -4606,6 +4876,1147 @@ function createApp(config) {
     return { status: 200, body: { ranked: await rankedOf(character.id) } };
   }
 
+  // ----- 0.33.0 GM/Concierge: auth, dashboard, jogadores, recompensas,
+  // supremos, leilão/market, entitlements, anúncios, tickets, auditoria,
+  // admins. Dinheiro real DESLIGADO em tudo (payments_enabled=false). -----
+
+  async function createAdminSession(actor, ip, userAgent) {
+    const token = security.generateToken();
+    const createdAt = nowIso();
+    const expiresAt = new Date(
+      Date.now() + (config.adminSessionTtlSeconds || 8 * 3600) * 1000).toISOString();
+    await db.run(`INSERT INTO admin_sessions
+      (id, admin_user_id, username, role, token_hash, created_at, expires_at,
+       last_seen_at, ip, user_agent)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [security.newId(), actor.id || null, actor.name, actor.role,
+      security.hashToken(token), createdAt, expiresAt, createdAt, ip || null,
+      userAgent ? String(userAgent).slice(0, 200) : null]);
+    return { token, expires_at: expiresAt };
+  }
+
+  async function handleAdminLogin(req, body, ip) {
+    requireObject(body);
+    rateLimiter.check(`admin-login:${ip}`,
+      (config.rateLimits && config.rateLimits.adminLogin)
+      || { max: 10, windowMs: 15 * 60 * 1000 });
+    let actor = null;
+    if (typeof body.admin_token === 'string' && body.admin_token) {
+      if (!config.adminToken) {
+        throw new ApiError(503, 'admin_disabled',
+          'Bootstrap desativado (TYPEMON_ADMIN_TOKEN não definido).');
+      }
+      if (!security.secretEquals(body.admin_token, config.adminToken)) {
+        await audit('system', null, 'admin.login_failed', 'admin', 'bootstrap', {}, ip);
+        throw unauthorized('invalid_admin_token', 'Token de administração inválido.');
+      }
+      actor = { id: null, name: 'owner-bootstrap', role: 'owner', bootstrap: true };
+    } else {
+      const username = typeof body.username === 'string' ? body.username.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!username || !password) {
+        throw badRequest('invalid_admin_login', 'Informe utilizador+senha admin ou admin_token.');
+      }
+      rateLimiter.check(`admin-login-user:${username.toLowerCase()}:${ip}`,
+        { max: 10, windowMs: 15 * 60 * 1000 });
+      const row = await db.get(
+        'SELECT * FROM admin_users WHERE lower(username) = lower(?)', [username]);
+      const ok = row && row.status === 'active'
+        && await security.verifyPassword(password, row.password_hash);
+      if (!ok) {
+        if (!row) await security.verifyPassword(password, await security.dummyPasswordHash());
+        await audit('system', null, 'admin.login_failed', 'admin',
+          username.slice(0, 32), {}, ip);
+        throw unauthorized('invalid_admin_credentials', 'Credenciais admin inválidas.');
+      }
+      actor = { id: row.id, name: row.username, role: row.role, bootstrap: false };
+      await db.run('UPDATE admin_users SET last_login_at = ? WHERE id = ?',
+        [nowIso(), row.id]);
+    }
+    const session = await createAdminSession(actor, ip, req.headers['user-agent']);
+    await gmAudit(actor, 'admin.login', 'admin', actor.id || actor.name,
+      { reason: 'login no painel GM', details: { bootstrap: Boolean(actor.bootstrap) } }, ip);
+    return {
+      status: 200,
+      body: {
+        token: session.token, expires_at: session.expires_at,
+        admin: gmActorView(actor), payments_enabled: false, version: VERSION,
+      },
+    };
+  }
+
+  async function handleAdminLogout(req, ip) {
+    const actor = await requireAdmin(req, null, ip);
+    if (actor.session_id) {
+      await db.run('UPDATE admin_sessions SET revoked_at = ? WHERE id = ?',
+        [nowIso(), actor.session_id]);
+    }
+    await gmAudit(actor, 'admin.logout', 'admin', actor.id || actor.name,
+      { reason: 'logout do painel GM' }, ip);
+    return { status: 200, body: { ok: true } };
+  }
+
+  function publicAdminUser(row) {
+    return {
+      id: row.id, username: row.username, role: row.role,
+      role_label: gm.ROLE_LABELS[row.role] || row.role, status: row.status,
+      created_by: row.created_by, created_at: row.created_at,
+      last_login_at: row.last_login_at,
+      permissions: gm.permissionsFor(row.role),
+    };
+  }
+
+  async function handleGmAdmins(req, method, seg, body, ip) {
+    const actor = await requireAdmin(req, 'admins.manage', ip);
+    if (method === 'GET' && seg.length === 4) {
+      const rows = await db.all('SELECT * FROM admin_users ORDER BY created_at', []);
+      return { status: 200, body: { admins: rows.map(publicAdminUser) } };
+    }
+    if (method === 'POST' && seg.length === 4) {
+      const reason = requireReasonConfirm(body);
+      const username = validateUsername(body.username);
+      if (!gm.ROLES.includes(body.role)) {
+        throw badRequest('invalid_role', `role deve ser um de: ${gm.ROLES.join(', ')}.`);
+      }
+      if (typeof body.password !== 'string' || body.password.length < 12
+        || body.password.length > 128) {
+        throw badRequest('invalid_password', 'Senha admin deve ter 12–128 caracteres.');
+      }
+      const existing = await db.get(
+        'SELECT id FROM admin_users WHERE lower(username) = lower(?)', [username]);
+      if (existing) throw new ApiError(409, 'admin_exists', 'Utilizador admin já existe.');
+      const row = {
+        id: security.newId(), username, role: body.role, status: 'active',
+        created_by: actor.name, created_at: nowIso(), last_login_at: null,
+      };
+      const passwordHash = await security.hashPassword(body.password);
+      await db.transaction(async () => {
+        await db.run(`INSERT INTO admin_users
+          (id, username, password_hash, role, status, created_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [row.id, username, passwordHash, body.role, actor.name, row.created_at, row.created_at]);
+        await gmAudit(actor, 'admin.user_create', 'admin_user', row.id,
+          { reason, after: { username, role: body.role } }, ip);
+      });
+      return { status: 201, body: { admin: publicAdminUser(row) } };
+    }
+    if (method === 'POST' && seg.length === 6) {
+      const reason = requireReasonConfirm(body);
+      const target = await db.get('SELECT * FROM admin_users WHERE id = ?', [seg[4]]);
+      if (!target) throw notFound('Utilizador admin');
+      const action = seg[5];
+      if (target.id === actor.id && ['disable', 'role'].includes(action)) {
+        throw new ApiError(409, 'admin_self_lockout',
+          'Não podes desativar/des-promover a tua própria conta admin.');
+      }
+      await db.transaction(async () => {
+        if (action === 'disable' || action === 'enable') {
+          const status = action === 'disable' ? 'disabled' : 'active';
+          await db.run('UPDATE admin_users SET status = ?, updated_at = ? WHERE id = ?',
+            [status, nowIso(), target.id]);
+          if (status === 'disabled') {
+            await db.run(`UPDATE admin_sessions SET revoked_at = ?
+              WHERE admin_user_id = ? AND revoked_at IS NULL`, [nowIso(), target.id]);
+          }
+          await gmAudit(actor, `admin.user_${action}`, 'admin_user', target.id,
+            { reason, before: { status: target.status }, after: { status } }, ip);
+        } else if (action === 'role') {
+          if (!gm.ROLES.includes(body.role)) {
+            throw badRequest('invalid_role', `role deve ser um de: ${gm.ROLES.join(', ')}.`);
+          }
+          await db.run('UPDATE admin_users SET role = ?, updated_at = ? WHERE id = ?',
+            [body.role, nowIso(), target.id]);
+          await gmAudit(actor, 'admin.user_role', 'admin_user', target.id,
+            { reason, before: { role: target.role }, after: { role: body.role } }, ip);
+        } else if (action === 'reset-password') {
+          if (typeof body.password !== 'string' || body.password.length < 12
+            || body.password.length > 128) {
+            throw badRequest('invalid_password', 'Senha admin deve ter 12–128 caracteres.');
+          }
+          const passwordHash = await security.hashPassword(body.password);
+          await db.run('UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?',
+            [passwordHash, nowIso(), target.id]);
+          await db.run(`UPDATE admin_sessions SET revoked_at = ?
+            WHERE admin_user_id = ? AND revoked_at IS NULL`, [nowIso(), target.id]);
+          await gmAudit(actor, 'admin.user_reset_password', 'admin_user', target.id,
+            { reason }, ip);
+        } else {
+          throw notFound('Rota admin');
+        }
+      });
+      const fresh = await db.get('SELECT * FROM admin_users WHERE id = ?', [target.id]);
+      return { status: 200, body: { admin: publicAdminUser(fresh) } };
+    }
+    throw notFound('Rota admin');
+  }
+
+  async function gmOnlinePlayers() {
+    const cutoff = new Date(
+      Date.now() - limitOf('presenceTtlSeconds', 90) * 1000).toISOString();
+    const rows = await db.all(`SELECT p.character_id, p.location, p.status,
+        p.activity, p.last_seen_at, c.name AS character_name, u.username, u.id AS user_id
+      FROM presence p JOIN characters c ON c.id = p.character_id
+      JOIN users u ON u.id = p.user_id
+      WHERE p.last_seen_at > ? ORDER BY p.last_seen_at DESC LIMIT 100`, [cutoff]);
+    return rows;
+  }
+
+  async function handleGmDashboard(req, ip) {
+    await requireAdmin(req, 'dashboard.read', ip);
+    const one = async (sql, params = []) => Number((await db.get(sql, params)).n) || 0;
+    const onlinePlayers = await gmOnlinePlayers();
+    const walletTotals = await db.all(`SELECT currency,
+        COALESCE(SUM(amount), 0) AS total FROM wallet_ledger GROUP BY currency`, []);
+    const totalOf = (currency) => {
+      const row = walletTotals.find((r) => r.currency === currency);
+      return row ? Number(row.total) || 0 : 0;
+    };
+    const community = await communityStatus();
+    const metrics = {
+      accounts: await one('SELECT COUNT(*) AS n FROM users'),
+      characters: await one('SELECT COUNT(*) AS n FROM characters'),
+      online: onlinePlayers.length,
+      captures_official: await one(
+        "SELECT COUNT(*) AS n FROM encounters WHERE status = 'captured'"),
+      typemons_verified: await one(
+        'SELECT COUNT(*) AS n FROM typemon_instances WHERE verified = 1'),
+      prismas_total: totalOf('prismas'),
+      moedas_total: totalOf('moedas'),
+      auction_escrow: Number((await db.get(`SELECT COALESCE(SUM(escrow_amount),0) AS n
+        FROM auction_bids WHERE status = 'active'`, [])).n) || 0,
+      treasury_prismas: Number((await db.get(`SELECT COALESCE(SUM(amount),0) AS n
+        FROM treasury_ledger WHERE currency = 'prismas'`, [])).n) || 0,
+      clans: await one('SELECT COUNT(*) AS n FROM clans'),
+      clan_members: await one('SELECT COUNT(*) AS n FROM clan_members'),
+      community_week_total: community.total,
+      community_contributors: community.contributors,
+      auctions_active: await one(
+        "SELECT COUNT(*) AS n FROM auctions WHERE status = 'active'"),
+      market_active: await one(
+        "SELECT COUNT(*) AS n FROM market_listings WHERE status = 'active'"),
+      tickets_open: await one(
+        "SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'open'"),
+      tickets_answered: await one(
+        "SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'answered'"),
+      flags_open: await one('SELECT COUNT(*) AS n FROM flags WHERE resolved_at IS NULL'),
+      chat_reports_open: await one(
+        "SELECT COUNT(*) AS n FROM chat_reports WHERE status = 'open'"),
+      bans_active: await one(`SELECT COUNT(*) AS n FROM bans WHERE revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ?)`, [nowIso()]),
+      mutes_active: await one(`SELECT COUNT(*) AS n FROM chat_mutes
+        WHERE expires_at IS NULL OR expires_at > ?`, [nowIso()]),
+      supremes_claimed: Number((await db.get(`SELECT COALESCE(SUM(claimed_count),0) AS n
+        FROM supreme_registry`, [])).n) || 0,
+      vip_active: await one(`SELECT COUNT(*) AS n FROM vip_entitlements
+        WHERE status = 'active' AND expires_at > ?`, [nowIso()]),
+      founders: await one(
+        "SELECT COUNT(*) AS n FROM founder_entitlements WHERE status = 'active'"),
+      announcements_active: await one(`SELECT COUNT(*) AS n FROM announcements
+        WHERE enabled = 1 AND starts_at <= ? AND ends_at > ?`, [nowIso(), nowIso()]),
+    };
+    // Alertas anti-fraude simples (leitura; decisão é sempre humana).
+    const alerts = [];
+    const rich = await db.all(`SELECT w.character_id, c.name AS character_name,
+        SUM(w.amount) AS balance FROM wallet_ledger w
+      JOIN characters c ON c.id = w.character_id
+      WHERE w.currency = 'prismas' GROUP BY w.character_id, c.name
+      HAVING SUM(w.amount) > ? ORDER BY balance DESC LIMIT 10`,
+    [gm.FRAUD_THRESHOLDS.anomalousPrismaBalance]);
+    for (const row of rich) {
+      alerts.push({
+        type: 'anomalous_balance', severity: 'medium',
+        character_id: row.character_id, character_name: row.character_name,
+        balance: Number(row.balance),
+        message: `Saldo anómalo: ${row.character_name} tem ${row.balance} Prismas `
+          + `(limiar ${gm.FRAUD_THRESHOLDS.anomalousPrismaBalance}). Rever ledger antes de agir.`,
+      });
+    }
+    const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const rewards24h = await db.get(`SELECT COUNT(*) AS n,
+        COALESCE(SUM(CASE WHEN currency = 'prismas' THEN amount ELSE 0 END),0) AS prismas
+      FROM rewards WHERE created_at > ? AND created_by <> 'system'`, [since24h]);
+    if (Number(rewards24h.n) > gm.FRAUD_THRESHOLDS.rewardsLast24hCount
+      || Number(rewards24h.prismas) > gm.FRAUD_THRESHOLDS.rewardsLast24hPrismas) {
+      alerts.push({
+        type: 'many_rewards', severity: 'medium',
+        count: Number(rewards24h.n), prismas: Number(rewards24h.prismas),
+        message: `Muitas recompensas GM em 24h: ${rewards24h.n} registos, `
+          + `${rewards24h.prismas} Prismas. Confirmar na auditoria.`,
+      });
+    }
+    const highFlags = await one(`SELECT COUNT(*) AS n FROM flags
+      WHERE resolved_at IS NULL AND severity = 'high'`);
+    if (highFlags > 0) {
+      alerts.push({
+        type: 'high_flags', severity: 'high', count: highFlags,
+        message: `${highFlags} flag(s) de severidade alta por rever.`,
+      });
+    }
+    const openFlags = await db.all(`SELECT id, user_id, character_id, flag_type,
+        severity, created_by, created_at FROM flags
+      WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 50`, []);
+    const openReports = await db.all(`SELECT r.id, r.message_id, r.reason,
+        r.created_at, m.body AS message_body, m.user_id AS author_user_id
+      FROM chat_reports r JOIN chat_messages m ON m.id = r.message_id
+      WHERE r.status = 'open' ORDER BY r.created_at DESC LIMIT 50`, []);
+    return {
+      status: 200,
+      body: {
+        version: VERSION, payments_enabled: false,
+        server_id: 'galatico', server_name: config.serverName,
+        metrics, alerts, online_players: onlinePlayers,
+        // Moeda real oficial (decisão Renan 19:43 WET): Real brasileiro.
+        // Preços só de referência; checkout continua DESLIGADO.
+        currency: { code: 'BRL', symbol: 'R$', payments_enabled: false,
+          reference_products: entitlements.publicCatalog().products,
+          note: 'Preços oficiais em R$ (BRL): VIP R$ 10/7 dias, '
+            + 'R$ 30/30 dias, Fundador R$ 100. EUR só conversão informativa. '
+            + 'Sem checkout/Pix ativo até regularização + provedor oficial.' },
+        open_flags: openFlags, open_chat_reports: openReports,
+        community_event: community,
+        note: 'Métricas reais do backend; nenhum jogador inventado. '
+          + 'Prismas virtuais; pagamentos reais desligados.',
+      },
+    };
+  }
+
+  async function gmPlayerSummary(userRow, onlineIds) {
+    const characters = await db.all(
+      'SELECT id, name, server_id, created_at FROM characters WHERE user_id = ? ORDER BY created_at',
+      [userRow.id]);
+    const ban = await activeBan(userRow.id);
+    const mute = await db.get(`SELECT * FROM chat_mutes WHERE user_id = ?
+      AND (expires_at IS NULL OR expires_at > ?)`, [userRow.id, nowIso()]);
+    const flagsOpen = Number((await db.get(`SELECT COUNT(*) AS n FROM flags
+      WHERE user_id = ? AND resolved_at IS NULL`, [userRow.id])).n) || 0;
+    return {
+      ...publicUser(userRow),
+      banned: Boolean(ban), ban_expires_at: ban ? ban.expires_at : null,
+      muted: Boolean(mute), mute_expires_at: mute ? mute.expires_at : null,
+      online: onlineIds.has(userRow.id),
+      flags_open: flagsOpen,
+      characters: characters.map((c) => ({
+        id: c.id, name: c.name, server_id: c.server_id, created_at: c.created_at,
+      })),
+    };
+  }
+
+  async function handleGmPlayers(req, url, ip) {
+    await requireAdmin(req, 'players.read', ip);
+    const search = (url.searchParams.get('search') || '').trim().slice(0, 80);
+    const limit = Math.min(100, Math.max(1,
+      Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    let rows;
+    if (search) {
+      const like = `%${search}%`;
+      rows = await db.all(`SELECT DISTINCT u.* FROM users u
+        LEFT JOIN characters c ON c.user_id = u.id
+        WHERE u.username LIKE ? OR u.email LIKE ? OR u.id = ?
+          OR c.name LIKE ? OR c.id = ?
+        ORDER BY u.created_at DESC LIMIT ?`,
+      [like, like, search, like, search, limit]);
+    } else {
+      rows = await db.all(
+        'SELECT * FROM users ORDER BY created_at DESC LIMIT ?', [limit]);
+    }
+    const onlineIds = new Set((await gmOnlinePlayers()).map((p) => p.user_id));
+    const players = [];
+    for (const row of rows) players.push(await gmPlayerSummary(row, onlineIds));
+    return { status: 200, body: { players, search: search || null } };
+  }
+
+  async function handleGmPlayerDetail(req, userId, ip) {
+    await requireAdmin(req, 'players.read', ip);
+    const target = await adminTargetUser(userId);
+    const onlineIds = new Set((await gmOnlinePlayers()).map((p) => p.user_id));
+    const summary = await gmPlayerSummary(target, onlineIds);
+    const characters = [];
+    for (const c of summary.characters) {
+      const typemons = Number((await db.get(
+        'SELECT COUNT(*) AS n FROM typemon_instances WHERE character_id = ?',
+        [c.id])).n) || 0;
+      const membership = await membershipOf(c.id);
+      characters.push({
+        ...c,
+        prismas: await walletBalance(c.id, 'prismas'),
+        moedas: await walletBalance(c.id, 'moedas'),
+        typemons,
+        clan_name: membership ? membership.clan_name : null,
+        ranked: await rankedOf(c.id),
+      });
+    }
+    const bans = await db.all(
+      'SELECT id, reason, created_by, created_at, expires_at, revoked_at FROM bans WHERE user_id = ? ORDER BY created_at DESC LIMIT 20',
+      [target.id]);
+    const flags = await db.all(
+      'SELECT id, character_id, flag_type, severity, created_by, created_at, resolved_at, resolved_by FROM flags WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+      [target.id]);
+    const rewards = (await db.all(
+      'SELECT * FROM rewards WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+      [target.id])).map(publicReward);
+    const supremes = await db.all(`SELECT s.id, s.variant_key, s.species_id,
+        s.serial, s.status, s.owner_character_id,
+        COALESCE(g.state, 'owned') AS gm_state
+      FROM supreme_instances s
+      LEFT JOIN gm_supreme_state g ON g.instance_id = s.id
+      WHERE s.owner_user_id = ? ORDER BY s.created_at DESC LIMIT 50`, [target.id]);
+    const tickets = await db.all(`SELECT id, category, subject, status,
+        created_at, updated_at FROM support_tickets WHERE user_id = ?
+      ORDER BY updated_at DESC LIMIT 20`, [target.id]);
+    const history = await db.all(`SELECT seq, actor_name, actor_role, action,
+        target_type, target_id, reason, created_at FROM gm_audit_log
+      WHERE target_id = ? ORDER BY seq DESC LIMIT 50`, [target.id]);
+    const sessions = await db.get(`SELECT COUNT(*) AS n, MAX(last_seen_at) AS last_seen
+      FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+    [target.id, nowIso()]);
+    return {
+      status: 200,
+      body: {
+        player: {
+          user: publicUser(target),
+          banned: summary.banned, muted: summary.muted, online: summary.online,
+          characters, bans, flags, rewards, supremes, tickets, history,
+          entitlements: await entitlementSummary(target.id, ip),
+          active_sessions: Number(sessions.n) || 0,
+          last_seen_at: sessions.last_seen || null,
+        },
+        payments_enabled: false,
+      },
+    };
+  }
+
+  async function handleGmReward(req, body, ip) {
+    const actor = await requireAdmin(req, 'rewards.grant', ip);
+    const reason = requireReasonConfirm(body);
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    if (!idempotencyKey) {
+      throw badRequest('invalid_idempotency_key', 'idempotency_key é obrigatória (8–128).');
+    }
+    rateLimiter.check(`gm-reward:${actor.name}`, { max: 30, windowMs: 60 * 60 * 1000 });
+    const character = await db.get('SELECT * FROM characters WHERE id = ?',
+      [String(body.character_id || '')]);
+    if (!character) throw notFound('Personagem');
+    if (await activeBan(character.user_id)) {
+      throw new ApiError(403, 'account_banned', 'Conta banida: recompensa bloqueada.');
+    }
+    const limits = gm.REWARD_LIMITS[actor.role] || { prismas: 0, moedas: 0, item_quantity: 0 };
+    const isItem = body.item_id !== undefined && body.item_id !== null && body.item_id !== '';
+    let currency = null; let amount = null; let itemId = null; let quantity = null;
+    if (isItem) {
+      if (typeof body.item_id !== 'string' || !ITEM_ID_RE.test(body.item_id)) {
+        throw badRequest('invalid_item_id', 'item_id inválido.');
+      }
+      if (!Number.isInteger(body.quantity) || body.quantity <= 0
+        || body.quantity > limits.item_quantity) {
+        throw new ApiError(422, 'reward_limit',
+          `Quantidade acima do limite do papel ${actor.role} (${limits.item_quantity}).`);
+      }
+      itemId = body.item_id; quantity = body.quantity;
+    } else {
+      currency = body.currency === undefined ? 'prismas' : body.currency;
+      if (!['prismas', 'moedas'].includes(currency)) {
+        throw badRequest('invalid_currency', "currency deve ser 'prismas' ou 'moedas' (virtuais).");
+      }
+      if (!Number.isInteger(body.amount) || body.amount <= 0
+        || body.amount > limits[currency]) {
+        throw new ApiError(422, 'reward_limit',
+          `Valor acima do limite do papel ${actor.role} (${limits[currency]} ${currency}).`);
+      }
+      amount = body.amount;
+    }
+    const result = await db.transaction(async () => {
+      const existing = await db.get(
+        'SELECT * FROM rewards WHERE idempotency_key = ?', [idempotencyKey]);
+      if (existing) {
+        if (existing.user_id !== character.user_id) {
+          throw new ApiError(409, 'idempotency_conflict',
+            'idempotency_key já usado para outra recompensa.');
+        }
+        return { reward: existing, duplicate: true, balance: null };
+      }
+      const reward = {
+        id: security.newId(), user_id: character.user_id,
+        reward_type: isItem ? 'item' : 'currency', currency, amount,
+        item_id: itemId, quantity, reason, status: 'claimed',
+        created_at: nowIso(), claimed_at: nowIso(),
+        claimed_character_id: character.id,
+      };
+      let balance = null; let inventoryQuantity = null;
+      if (isItem) {
+        inventoryQuantity = await applyInventoryDelta(character.id, itemId, quantity);
+      } else {
+        const applied = await applyWalletDelta(character.id, currency, amount,
+          'gm_reward', `gm-reward:${idempotencyKey}`);
+        balance = applied.balance;
+        if (applied.duplicate) return { reward: null, duplicate: true, balance };
+      }
+      await db.run(`INSERT INTO rewards
+        (id, user_id, reward_type, currency, amount, item_id, quantity, reason,
+         status, created_by, created_at, claimed_at, claimed_character_id, idempotency_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)`,
+      [reward.id, reward.user_id, reward.reward_type, currency, amount, itemId,
+        quantity, reason, actor.name, reward.created_at, reward.claimed_at,
+        character.id, idempotencyKey]);
+      await notify(character.user_id, character.id, 'gm_reward',
+        isItem ? `Recompensa GM: ${quantity}× ${itemId}.`
+          : `Recompensa GM: ${amount} ${currency === 'prismas' ? 'Prismas' : 'moedas'} (virtuais).`,
+        { reward_id: reward.id });
+      await gmAudit(actor, 'gm.reward_grant', 'character', character.id, {
+        reason,
+        after: {
+          user_id: character.user_id, currency, amount, item_id: itemId,
+          quantity, balance_after: balance, inventory_quantity: inventoryQuantity,
+          reward_id: reward.id,
+        },
+      }, ip);
+      return { reward, duplicate: false, balance, inventoryQuantity };
+    });
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: {
+        reward: result.reward ? publicReward(result.reward) : null,
+        duplicate: result.duplicate, balance: result.balance,
+        inventory_quantity: result.inventoryQuantity ?? null,
+        payments_enabled: false,
+      },
+    };
+  }
+
+  async function handleGmSupremes(req, url, ip) {
+    await requireAdmin(req, 'supremes.read', ip);
+    await settleExpiredAuctions(ip);
+    const search = (url.searchParams.get('search') || '').trim().slice(0, 80);
+    const rows = search
+      ? await db.all(`SELECT s.*, COALESCE(g.state,'owned') AS gm_state,
+            g.reason AS gm_reason
+          FROM supreme_instances s
+          LEFT JOIN gm_supreme_state g ON g.instance_id = s.id
+          WHERE s.id = ? OR s.species_id LIKE ? OR s.variant_key LIKE ?
+          ORDER BY s.created_at DESC LIMIT 100`,
+        [search, `%${search}%`, `%${search}%`])
+      : await db.all(`SELECT s.*, COALESCE(g.state,'owned') AS gm_state,
+            g.reason AS gm_reason
+          FROM supreme_instances s
+          LEFT JOIN gm_supreme_state g ON g.instance_id = s.id
+          ORDER BY s.created_at DESC LIMIT 100`, []);
+    const supremes = [];
+    for (const row of rows) {
+      const view = await publicSupreme(row, row.owner_user_id);
+      supremes.push({
+        ...view, gm_state: row.gm_state, gm_reason: row.gm_reason || '',
+        owner_user_id: row.owner_user_id, owner_character_id: row.owner_character_id,
+      });
+    }
+    const registry = (await db.all(
+      'SELECT * FROM supreme_registry ORDER BY species_id, tier', [])).map(registryRowView);
+    return { status: 200, body: { supremes, registry } };
+  }
+
+  async function handleGmSupremeAction(req, instanceId, action, body, ip) {
+    const actor = await requireAdmin(req, 'supremes.manage', ip);
+    const reason = requireReasonConfirm(body);
+    const result = await db.transaction(async () => {
+      const instance = await db.get(
+        'SELECT * FROM supreme_instances WHERE id = ?', [instanceId]);
+      if (!instance) throw notFound('Exemplar supremo');
+      const stateRow = await db.get(
+        'SELECT * FROM gm_supreme_state WHERE instance_id = ?', [instanceId]);
+      const before = {
+        owner_user_id: instance.owner_user_id,
+        owner_character_id: instance.owner_character_id,
+        status: instance.status,
+        gm_state: stateRow ? stateRow.state : 'owned',
+      };
+      if (action === 'revoke' || action === 'restore') {
+        if (action === 'revoke'
+          && (instance.status !== 'owned' || await activeAuctionForSupreme(instance.id))) {
+          throw new ApiError(409, 'supreme_listed',
+            'Exemplar em leilão ativo: cancela a listagem primeiro (escrow devolvido).');
+        }
+        const state = action === 'revoke' ? 'revoked' : 'owned';
+        await db.run(`INSERT INTO gm_supreme_state
+            (instance_id, state, reason, updated_by, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (instance_id) DO UPDATE SET state = excluded.state,
+            reason = excluded.reason, updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at`,
+        [instance.id, state, reason, actor.name, nowIso()]);
+        const historyJson = appendSupremeHistory(instance, {
+          event: action === 'revoke' ? 'gm_revoke' : 'gm_restore',
+          by: actor.name, reason,
+        });
+        await db.run(
+          'UPDATE supreme_instances SET history_json = ?, updated_at = ? WHERE id = ?',
+          [historyJson, nowIso(), instance.id]);
+        await notify(instance.owner_user_id, instance.owner_character_id,
+          action === 'revoke' ? 'supreme_revoked' : 'supreme_restored',
+          action === 'revoke'
+            ? `Supremo ${instance.species_id} #${instance.serial} revogado pela equipa GM.`
+            : `Supremo ${instance.species_id} #${instance.serial} restaurado pela equipa GM.`,
+          { instance_id: instance.id });
+        await gmAudit(actor, `gm.supreme_${action}`, 'supreme_instance', instance.id,
+          { reason, before, after: { ...before, gm_state: state } }, ip);
+        return { gm_state: state };
+      }
+      if (action === 'transfer') {
+        if (before.gm_state === 'revoked') {
+          throw new ApiError(409, 'supreme_revoked',
+            'Exemplar revogado: restaura antes de transferir.');
+        }
+        if (instance.status !== 'owned' || await activeAuctionForSupreme(instance.id)) {
+          throw new ApiError(409, 'supreme_listed',
+            'Exemplar em leilão ativo: cancela a listagem primeiro.');
+        }
+        const recipient = await resolveRecipientCharacter(body);
+        if (!recipient) throw notFound('Personagem destinatário');
+        if (recipient.id === instance.owner_character_id) {
+          throw badRequest('same_character', 'O exemplar já pertence a esse personagem.');
+        }
+        if (await activeBan(recipient.user_id)) {
+          throw new ApiError(403, 'recipient_banned', 'Conta destinatária banida.');
+        }
+        const historyJson = appendSupremeHistory(instance, {
+          event: 'gm_transfer', by: actor.name, reason,
+          from_user_id: instance.owner_user_id,
+          to_user_id: recipient.user_id, to_character_id: recipient.id,
+        });
+        await db.run(`UPDATE supreme_instances
+          SET owner_user_id = ?, owner_character_id = ?, history_json = ?, updated_at = ?
+          WHERE id = ?`,
+        [recipient.user_id, recipient.id, historyJson, nowIso(), instance.id]);
+        await notify(recipient.user_id, recipient.id, 'supreme_received',
+          `Recebeu ${instance.species_id} #${instance.serial} (transferência GM).`,
+          { instance_id: instance.id });
+        await notify(instance.owner_user_id, instance.owner_character_id,
+          'supreme_transferred',
+          `Supremo ${instance.species_id} #${instance.serial} transferido pela equipa GM.`,
+          { instance_id: instance.id });
+        await gmAudit(actor, 'gm.supreme_transfer', 'supreme_instance', instance.id, {
+          reason, before,
+          after: { owner_user_id: recipient.user_id, owner_character_id: recipient.id },
+        }, ip);
+        return { owner_user_id: recipient.user_id, owner_character_id: recipient.id };
+      }
+      throw notFound('Rota GM');
+    });
+    return { status: 200, body: { ok: true, ...result } };
+  }
+
+  async function handleGmListings(req, url, ip) {
+    await requireAdmin(req, 'market.read', ip);
+    await settleExpiredAuctions(ip);
+    await expireMarketListings(ip);
+    const status = url.searchParams.get('status') || 'active';
+    if (!['active', 'sold', 'cancelled', 'expired', 'all'].includes(status)) {
+      throw badRequest('invalid_status', 'status inválido.');
+    }
+    const auctionRows = status === 'all'
+      ? await db.all('SELECT * FROM auctions ORDER BY created_at DESC LIMIT 100', [])
+      : await db.all(
+        'SELECT * FROM auctions WHERE status = ? ORDER BY ends_at LIMIT 100', [status]);
+    const marketRows = status === 'all'
+      ? await db.all('SELECT * FROM market_listings ORDER BY created_at DESC LIMIT 100', [])
+      : await db.all(
+        'SELECT * FROM market_listings WHERE status = ? ORDER BY created_at DESC LIMIT 100',
+        [status]);
+    const auctions = [];
+    for (const row of auctionRows) {
+      auctions.push({
+        ...(await publicAuction(row, row.seller_user_id)),
+        seller_user_id: row.seller_user_id,
+        seller_character_id: row.seller_character_id,
+      });
+    }
+    const market = [];
+    for (const row of marketRows) {
+      market.push({
+        ...(await publicListing(row, row.seller_user_id)),
+        seller_user_id: row.seller_user_id,
+        seller_character_id: row.seller_character_id,
+      });
+    }
+    return { status: 200, body: { auctions, market, payments_enabled: false } };
+  }
+
+  async function handleGmCancelAuction(req, auctionId, body, ip) {
+    const actor = await requireAdmin(req, 'market.cancel', ip);
+    const reason = requireReasonConfirm(body);
+    const result = await db.transaction(async () => {
+      const auction = await db.get('SELECT * FROM auctions WHERE id = ?', [auctionId]);
+      if (!auction) throw notFound('Leilão');
+      if (auction.status !== 'active') {
+        throw new ApiError(409, 'auction_closed', 'Leilão já não está ativo.');
+      }
+      const before = {
+        status: auction.status, current_price: auction.current_price,
+        highest_bidder_character_id: auction.highest_bidder_character_id,
+      };
+      const updated = await db.run(`UPDATE auctions
+        SET status = 'cancelled', settled_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'active'`, [nowIso(), nowIso(), auction.id]);
+      if (updated.changes === 0) {
+        throw new ApiError(409, 'auction_closed', 'Leilão já não está ativo.');
+      }
+      const refunded = await refundActiveBid(auction);
+      await releaseAuctionAsset(auction);
+      await auctionHistory(auction.id, null, 'gm_cancelled',
+        { by: actor.name, reason });
+      await notify(auction.seller_user_id, auction.seller_character_id,
+        'auction_gm_cancelled',
+        'Leilão cancelado pela equipa GM; o ativo foi devolvido.',
+        { auction_id: auction.id });
+      await gmAudit(actor, 'gm.auction_cancel', 'auction', auction.id, {
+        reason, before,
+        after: {
+          status: 'cancelled',
+          escrow_refunded: refunded ? refunded.escrow_amount : 0,
+          asset_returned: true,
+        },
+      }, ip);
+      return { escrow_refunded: refunded ? refunded.escrow_amount : 0 };
+    });
+    return { status: 200, body: { ok: true, ...result } };
+  }
+
+  async function handleGmCancelMarket(req, listingId, body, ip) {
+    const actor = await requireAdmin(req, 'market.cancel', ip);
+    const reason = requireReasonConfirm(body);
+    await db.transaction(async () => {
+      const listing = await db.get(
+        'SELECT * FROM market_listings WHERE id = ?', [listingId]);
+      if (!listing) throw notFound('Anúncio Market');
+      if (listing.status !== 'active') {
+        throw new ApiError(409, 'listing_closed', 'Anúncio já não está ativo.');
+      }
+      const updated = await db.run(`UPDATE market_listings
+        SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'`,
+      [nowIso(), listing.id]);
+      if (updated.changes === 0) {
+        throw new ApiError(409, 'listing_closed', 'Anúncio já não está ativo.');
+      }
+      if (listing.asset_type === 'item' && listing.item_id) {
+        await applyInventoryDelta(
+          listing.seller_character_id, listing.item_id, listing.quantity);
+      }
+      await notify(listing.seller_user_id, listing.seller_character_id,
+        'market_gm_cancelled',
+        'Anúncio do Market cancelado pela equipa GM; o ativo foi devolvido.',
+        { listing_id: listing.id });
+      await gmAudit(actor, 'gm.market_cancel', 'market_listing', listing.id, {
+        reason,
+        before: { status: 'active', price: listing.price },
+        after: { status: 'cancelled', asset_returned: true },
+      }, ip);
+    });
+    return { status: 200, body: { ok: true } };
+  }
+
+  async function handleGmRevokeEntitlement(req, body, ip) {
+    const actor = await requireAdmin(req, 'entitlements.manage', ip);
+    const reason = requireReasonConfirm(body);
+    const target = await adminTargetUser(body.user_id);
+    if (!['vip', 'founder'].includes(body.kind)) {
+      throw badRequest('invalid_kind', "kind deve ser 'vip' ou 'founder'.");
+    }
+    const before = await entitlementSummary(target.id, ip);
+    await db.transaction(async () => {
+      let changes = 0;
+      if (body.kind === 'vip') {
+        changes = (await db.run(`UPDATE vip_entitlements
+          SET status = 'revoked', updated_at = ? WHERE user_id = ? AND status = 'active'`,
+        [nowIso(), target.id])).changes;
+      } else {
+        changes = (await db.run(`UPDATE founder_entitlements
+          SET status = 'revoked', updated_at = ? WHERE user_id = ? AND status = 'active'`,
+        [nowIso(), target.id])).changes;
+      }
+      if (changes === 0) {
+        throw new ApiError(409, 'entitlement_not_active',
+          'Entitlement não está ativo para revogar.');
+      }
+      await notify(target.id, null, 'entitlement_revoked',
+        body.kind === 'vip' ? 'VIP revogado pela equipa GM.'
+          : 'Pacote Fundador revogado pela equipa GM.', { kind: body.kind });
+      await gmAudit(actor, 'gm.entitlement_revoke', 'user', target.id, {
+        reason,
+        before: { [body.kind]: before[body.kind].status },
+        after: { [body.kind]: 'revoked' },
+        details: { payments_enabled: false },
+      }, ip);
+    });
+    return {
+      status: 200,
+      body: { ...(await entitlementSummary(target.id, ip)), payments_enabled: false },
+    };
+  }
+
+  function moderateAnnouncementText(raw, maxLength, field) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > maxLength) {
+      throw badRequest(`invalid_${field}`, `${field} deve ter 1–${maxLength} caracteres.`);
+    }
+    if (/(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|gg|xyz|top)\b)/i.test(text)) {
+      throw new ApiError(422, 'links_not_allowed', 'Anúncios não podem ter links.');
+    }
+    let out = text;
+    for (const word of CHAT_BANNED) {
+      out = out.replace(new RegExp(`\\b${word}\\b`, 'gi'), '***');
+    }
+    return out;
+  }
+
+  function publicAnnouncement(row) {
+    const now = nowIso();
+    return {
+      id: row.id, title: row.title, body: row.body,
+      starts_at: row.starts_at, ends_at: row.ends_at,
+      enabled: row.enabled === 1,
+      active_now: row.enabled === 1 && row.starts_at <= now && row.ends_at > now,
+      created_by: row.created_by, created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  async function activeAnnouncements() {
+    const rows = await db.all(`SELECT * FROM announcements
+      WHERE enabled = 1 AND starts_at <= ? AND ends_at > ?
+      ORDER BY starts_at DESC LIMIT 5`, [nowIso(), nowIso()]);
+    return rows.map(publicAnnouncement);
+  }
+
+  async function handleGmAnnouncements(req, method, seg, body, ip) {
+    if (method === 'GET') {
+      await requireAdmin(req, 'announcements.read', ip);
+      const rows = await db.all(
+        'SELECT * FROM announcements ORDER BY created_at DESC LIMIT 100', []);
+      return { status: 200, body: { announcements: rows.map(publicAnnouncement) } };
+    }
+    const actor = await requireAdmin(req, 'announcements.manage', ip);
+    const reason = requireReasonConfirm(body);
+    if (seg.length === 4) {
+      const title = moderateAnnouncementText(
+        body.title, gm.ANNOUNCEMENT_LIMITS.titleMaxLength, 'title');
+      const text = moderateAnnouncementText(
+        body.body, gm.ANNOUNCEMENT_LIMITS.bodyMaxLength, 'body');
+      const startsAt = body.starts_at ? new Date(body.starts_at) : new Date();
+      const endsAt = body.ends_at ? new Date(body.ends_at)
+        : new Date(Date.now() + 7 * 24 * 3600 * 1000);
+      if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime())
+        || endsAt <= startsAt
+        || endsAt - startsAt > gm.ANNOUNCEMENT_LIMITS.maxWindowDays * 24 * 3600 * 1000) {
+        throw badRequest('invalid_window',
+          `Janela inválida (fim depois do início, máx. ${gm.ANNOUNCEMENT_LIMITS.maxWindowDays} dias).`);
+      }
+      const row = {
+        id: security.newId(), title, body: text,
+        starts_at: startsAt.toISOString(), ends_at: endsAt.toISOString(),
+        enabled: body.enabled === false ? 0 : 1,
+        created_by: actor.name, created_at: nowIso(), updated_at: nowIso(),
+      };
+      await db.transaction(async () => {
+        await db.run(`INSERT INTO announcements
+          (id, title, body, starts_at, ends_at, enabled, created_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [row.id, row.title, row.body, row.starts_at, row.ends_at, row.enabled,
+          row.created_by, row.created_at, row.updated_at]);
+        await gmAudit(actor, 'gm.announcement_create', 'announcement', row.id,
+          { reason, after: { title, starts_at: row.starts_at, ends_at: row.ends_at } }, ip);
+      });
+      return { status: 201, body: { announcement: publicAnnouncement(row) } };
+    }
+    if (seg.length === 6 && seg[5] === 'toggle') {
+      const row = await db.get('SELECT * FROM announcements WHERE id = ?', [seg[4]]);
+      if (!row) throw notFound('Anúncio');
+      const enabled = body.enabled === true ? 1 : 0;
+      await db.transaction(async () => {
+        await db.run('UPDATE announcements SET enabled = ?, updated_at = ? WHERE id = ?',
+          [enabled, nowIso(), row.id]);
+        await gmAudit(actor, 'gm.announcement_toggle', 'announcement', row.id,
+          { reason, before: { enabled: row.enabled === 1 },
+            after: { enabled: enabled === 1 } }, ip);
+      });
+      const fresh = await db.get('SELECT * FROM announcements WHERE id = ?', [row.id]);
+      return { status: 200, body: { announcement: publicAnnouncement(fresh) } };
+    }
+    throw notFound('Rota GM');
+  }
+
+  function cleanTicketText(raw, maxLength, field) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > maxLength) {
+      throw badRequest(`invalid_${field}`, `${field} deve ter 1–${maxLength} caracteres.`);
+    }
+    if (/(https?:\/\/|www\.)/i.test(text)) {
+      throw new ApiError(422, 'links_not_allowed',
+        'Tickets não podem ter links (segurança da conta).');
+    }
+    return text;
+  }
+
+  async function ticketView(row, { withMessages = false } = {}) {
+    const view = {
+      id: row.id, user_id: row.user_id, character_id: row.character_id,
+      username: await usernameOf(row.user_id),
+      category: row.category,
+      category_label: gm.TICKET_CATEGORY_LABELS[row.category] || row.category,
+      subject: row.subject, status: row.status, assigned_to: row.assigned_to,
+      created_at: row.created_at, updated_at: row.updated_at,
+      closed_at: row.closed_at,
+    };
+    if (withMessages) {
+      view.messages = await db.all(`SELECT id, author_type, author_name, body, created_at
+        FROM support_ticket_messages WHERE ticket_id = ?
+        ORDER BY created_at, id`, [row.id]);
+    }
+    return view;
+  }
+
+  async function handleSupportTickets(req, method, seg, body, url, ip) {
+    const { user } = await authenticate(req);
+    if (method === 'GET' && seg.length === 3) {
+      const rows = await db.all(`SELECT * FROM support_tickets WHERE user_id = ?
+        ORDER BY updated_at DESC LIMIT 50`, [user.id]);
+      const tickets = [];
+      for (const row of rows) tickets.push(await ticketView(row));
+      return {
+        status: 200,
+        body: {
+          tickets,
+          categories: gm.TICKET_CATEGORIES.map((id) => ({
+            id, label: gm.TICKET_CATEGORY_LABELS[id],
+          })),
+          announcements: await activeAnnouncements(),
+        },
+      };
+    }
+    if (method === 'POST' && seg.length === 3) {
+      requireObject(body);
+      if (!gm.TICKET_CATEGORIES.includes(body.category)) {
+        throw badRequest('invalid_category',
+          `category deve ser uma de: ${gm.TICKET_CATEGORIES.join(', ')}.`);
+      }
+      const subject = cleanTicketText(body.subject, gm.TICKET_LIMITS.subjectMaxLength, 'subject');
+      const text = cleanTicketText(body.body, gm.TICKET_LIMITS.bodyMaxLength, 'body');
+      let characterId = null;
+      if (body.character_id) {
+        characterId = (await ownedCharacter(user.id, body.character_id)).id;
+      }
+      const open = Number((await db.get(`SELECT COUNT(*) AS n FROM support_tickets
+        WHERE user_id = ? AND status <> 'closed'`, [user.id])).n) || 0;
+      if (open >= gm.TICKET_LIMITS.maxOpenPerUser) {
+        throw new ApiError(429, 'ticket_limit',
+          `Máximo de ${gm.TICKET_LIMITS.maxOpenPerUser} tickets abertos. Fecha um ou aguarda resposta.`);
+      }
+      const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      const today = Number((await db.get(`SELECT COUNT(*) AS n FROM support_tickets
+        WHERE user_id = ? AND created_at > ?`, [user.id, since])).n) || 0;
+      if (today >= gm.TICKET_LIMITS.maxCreatedPerDay) {
+        throw new ApiError(429, 'ticket_limit', 'Limite diário de tickets atingido.');
+      }
+      // Rate limit só depois de validar (tentativa inválida não gasta quota).
+      rateLimiter.check(`ticket-create:${user.id}`, { max: 5, windowMs: 24 * 3600 * 1000 });
+      const row = {
+        id: security.newId(), user_id: user.id, character_id: characterId,
+        category: body.category, subject, status: 'open', assigned_to: null,
+        created_at: nowIso(), updated_at: nowIso(), closed_at: null,
+      };
+      await db.transaction(async () => {
+        await db.run(`INSERT INTO support_tickets
+          (id, user_id, character_id, category, subject, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
+        [row.id, user.id, characterId, row.category, subject, row.created_at, row.updated_at]);
+        await db.run(`INSERT INTO support_ticket_messages
+          (id, ticket_id, author_type, author_id, author_name, body, created_at)
+          VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+        [security.newId(), row.id, user.id, user.username, text, row.created_at]);
+        await audit('user', user.id, 'support.ticket_create', 'support_ticket',
+          row.id, { category: row.category }, ip);
+      });
+      return { status: 201, body: { ticket: await ticketView(row, { withMessages: true }) } };
+    }
+    if (seg.length >= 4) {
+      const row = await db.get(
+        'SELECT * FROM support_tickets WHERE id = ? AND user_id = ?', [seg[3], user.id]);
+      if (!row) throw notFound('Ticket');
+      if (method === 'GET' && seg.length === 4) {
+        return { status: 200, body: { ticket: await ticketView(row, { withMessages: true }) } };
+      }
+      if (method === 'POST' && seg.length === 5 && seg[4] === 'messages') {
+        requireObject(body);
+        if (row.status === 'closed') {
+          throw new ApiError(409, 'ticket_closed', 'Ticket fechado: abre um novo se precisares.');
+        }
+        rateLimiter.check(`ticket-message:${user.id}`, { max: 30, windowMs: 60 * 60 * 1000 });
+        const text = cleanTicketText(body.body, gm.TICKET_LIMITS.messageMaxLength, 'body');
+        await db.transaction(async () => {
+          await db.run(`INSERT INTO support_ticket_messages
+            (id, ticket_id, author_type, author_id, author_name, body, created_at)
+            VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+          [security.newId(), row.id, user.id, user.username, text, nowIso()]);
+          await db.run(`UPDATE support_tickets SET status = 'open', updated_at = ?
+            WHERE id = ?`, [nowIso(), row.id]);
+        });
+        const fresh = await db.get('SELECT * FROM support_tickets WHERE id = ?', [row.id]);
+        return { status: 201, body: { ticket: await ticketView(fresh, { withMessages: true }) } };
+      }
+      if (method === 'POST' && seg.length === 5 && seg[4] === 'close') {
+        await db.run(`UPDATE support_tickets SET status = 'closed', closed_at = ?,
+          updated_at = ? WHERE id = ?`, [nowIso(), nowIso(), row.id]);
+        const fresh = await db.get('SELECT * FROM support_tickets WHERE id = ?', [row.id]);
+        return { status: 200, body: { ticket: await ticketView(fresh, { withMessages: true }) } };
+      }
+    }
+    throw notFound('Rota');
+  }
+
+  async function handleGmTickets(req, method, seg, body, url, ip) {
+    if (method === 'GET' && seg.length === 4) {
+      await requireAdmin(req, 'tickets.read', ip);
+      const status = url.searchParams.get('status') || 'open';
+      if (!['open', 'answered', 'closed', 'all'].includes(status)) {
+        throw badRequest('invalid_status', 'status inválido.');
+      }
+      const rows = status === 'all'
+        ? await db.all(
+          'SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 100', [])
+        : await db.all(`SELECT * FROM support_tickets WHERE status = ?
+            ORDER BY updated_at DESC LIMIT 100`, [status]);
+      const tickets = [];
+      for (const row of rows) tickets.push(await ticketView(row));
+      return { status: 200, body: { tickets } };
+    }
+    if (method === 'GET' && seg.length === 5) {
+      await requireAdmin(req, 'tickets.read', ip);
+      const row = await db.get('SELECT * FROM support_tickets WHERE id = ?', [seg[4]]);
+      if (!row) throw notFound('Ticket');
+      return { status: 200, body: { ticket: await ticketView(row, { withMessages: true }) } };
+    }
+    const actor = await requireAdmin(req, 'tickets.reply', ip);
+    const row = await db.get('SELECT * FROM support_tickets WHERE id = ?', [seg[4] || '']);
+    if (!row) throw notFound('Ticket');
+    if (method === 'POST' && seg.length === 6 && seg[5] === 'reply') {
+      requireObject(body);
+      if (row.status === 'closed') {
+        throw new ApiError(409, 'ticket_closed', 'Ticket fechado.');
+      }
+      const text = cleanTicketText(body.body, gm.TICKET_LIMITS.messageMaxLength, 'body');
+      await db.transaction(async () => {
+        await db.run(`INSERT INTO support_ticket_messages
+          (id, ticket_id, author_type, author_id, author_name, body, created_at)
+          VALUES (?, ?, 'admin', ?, ?, ?, ?)`,
+        [security.newId(), row.id, actor.id, actor.name, text, nowIso()]);
+        await db.run(`UPDATE support_tickets SET status = 'answered',
+          assigned_to = ?, updated_at = ? WHERE id = ?`,
+        [actor.name, nowIso(), row.id]);
+        await notify(row.user_id, row.character_id, 'support_reply',
+          `Suporte respondeu ao ticket “${row.subject}”.`, { ticket_id: row.id });
+        await gmAudit(actor, 'gm.ticket_reply', 'support_ticket', row.id,
+          { reason: 'resposta de suporte', after: { status: 'answered' } }, ip);
+      });
+      const fresh = await db.get('SELECT * FROM support_tickets WHERE id = ?', [row.id]);
+      return { status: 201, body: { ticket: await ticketView(fresh, { withMessages: true }) } };
+    }
+    if (method === 'POST' && seg.length === 6 && seg[5] === 'close') {
+      const reason = requireReasonConfirm(body);
+      await db.transaction(async () => {
+        await db.run(`UPDATE support_tickets SET status = 'closed', closed_at = ?,
+          assigned_to = ?, updated_at = ? WHERE id = ?`,
+        [nowIso(), actor.name, nowIso(), row.id]);
+        await gmAudit(actor, 'gm.ticket_close', 'support_ticket', row.id,
+          { reason, before: { status: row.status }, after: { status: 'closed' } }, ip);
+      });
+      const fresh = await db.get('SELECT * FROM support_tickets WHERE id = ?', [row.id]);
+      return { status: 200, body: { ticket: await ticketView(fresh, { withMessages: true }) } };
+    }
+    if (method === 'POST' && seg.length === 6 && seg[5] === 'reopen') {
+      const reason = requireReasonConfirm(body);
+      await db.transaction(async () => {
+        await db.run(`UPDATE support_tickets SET status = 'open', closed_at = NULL,
+          updated_at = ? WHERE id = ?`, [nowIso(), row.id]);
+        await gmAudit(actor, 'gm.ticket_reopen', 'support_ticket', row.id,
+          { reason, before: { status: row.status }, after: { status: 'open' } }, ip);
+      });
+      const fresh = await db.get('SELECT * FROM support_tickets WHERE id = ?', [row.id]);
+      return { status: 200, body: { ticket: await ticketView(fresh, { withMessages: true }) } };
+    }
+    throw notFound('Rota GM');
+  }
+
+  async function handleGmFlagResolve(req, flagId, body, ip) {
+    const actor = await requireAdmin(req, 'flags.resolve', ip);
+    const reason = requireReasonConfirm(body);
+    await db.transaction(async () => {
+      const flag = await db.get('SELECT * FROM flags WHERE id = ?', [flagId]);
+      if (!flag) throw notFound('Flag');
+      if (flag.resolved_at) {
+        throw new ApiError(409, 'flag_resolved', 'Flag já resolvida.');
+      }
+      await db.run('UPDATE flags SET resolved_at = ?, resolved_by = ? WHERE id = ?',
+        [nowIso(), actor.name, flagId]);
+      await gmAudit(actor, 'gm.flag_resolve', 'flag', flagId, {
+        reason,
+        before: { resolved: false, flag_type: flag.flag_type, user_id: flag.user_id },
+        after: { resolved: true },
+      }, ip);
+    });
+    return { status: 200, body: { ok: true } };
+  }
+
+  function gmAuditView(row) {
+    return {
+      id: row.id, seq: Number(row.seq), actor_id: row.actor_id,
+      actor_name: row.actor_name, actor_role: row.actor_role,
+      action: row.action, target_type: row.target_type, target_id: row.target_id,
+      reason: row.reason,
+      before: parseJsonSafe(row.before_json, {}),
+      after: parseJsonSafe(row.after_json, {}),
+      details: parseJsonSafe(row.details_json, {}),
+      prev_hash: row.prev_hash, entry_hash: row.entry_hash,
+      created_at: row.created_at,
+    };
+  }
+
+  async function handleGmAudit(req, url, ip, verifyOnly) {
+    await requireAdmin(req, 'audit.read', ip);
+    if (verifyOnly) {
+      const rows = await db.all('SELECT * FROM gm_audit_log ORDER BY seq ASC', []);
+      let prevHash = 'GENESIS';
+      for (const row of rows) {
+        const canonical = JSON.stringify([Number(row.seq), row.actor_id || null,
+          row.actor_name, row.actor_role, row.action, row.target_type || null,
+          row.target_id || null, row.reason,
+          parseJsonSafe(row.before_json, {}), parseJsonSafe(row.after_json, {}),
+          parseJsonSafe(row.details_json, {}), row.ip || null, row.created_at]);
+        const expected = crypto.createHash('sha256')
+          .update(`${prevHash}|${canonical}`, 'utf8').digest('hex');
+        if (row.prev_hash !== prevHash || row.entry_hash !== expected) {
+          return {
+            status: 200,
+            body: { valid: false, checked: rows.length, broken_at_seq: Number(row.seq) },
+          };
+        }
+        prevHash = row.entry_hash;
+      }
+      return { status: 200, body: { valid: true, checked: rows.length } };
+    }
+    const limit = Math.min(200, Math.max(1,
+      Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const action = url.searchParams.get('action');
+    const targetId = url.searchParams.get('target_id');
+    let rows;
+    if (action) {
+      rows = await db.all(`SELECT * FROM gm_audit_log WHERE action = ?
+        ORDER BY seq DESC LIMIT ?`, [action, limit]);
+    } else if (targetId) {
+      rows = await db.all(`SELECT * FROM gm_audit_log WHERE target_id = ?
+        ORDER BY seq DESC LIMIT ?`, [targetId, limit]);
+    } else {
+      rows = await db.all(
+        'SELECT * FROM gm_audit_log ORDER BY seq DESC LIMIT ?', [limit]);
+    }
+    return { status: 200, body: { events: rows.map(gmAuditView) } };
+  }
+
   // ---------- roteamento ----------
 
   async function route(req, url, body, ip) {
@@ -4692,6 +6103,13 @@ function createApp(config) {
           note: 'Jornada de estreia de 8 marcos a partir do progresso real, tutorial pulável, retenção sem FOMO e auditoria uma-mão/acessibilidade. Sem dinheiro real.' },
         // 0.31.0 comunidade viva: evento da semana + objetivo global real.
         community,
+        // 0.33.0 GM/Concierge: painel RBAC + tickets + anúncios.
+        // Sem dados admin aqui; dinheiro real continua desligado.
+        gm: { panel: true, panel_path: '/admin', rbac: true,
+          audit_hash_chain: true, support_tickets: true,
+          announcements: true, payments_enabled: false,
+          note: 'Painel GM em /admin exige login admin. Suporte por ticket no jogo; Prismas virtuais.' },
+        announcements: await activeAnnouncements(),
         // 0.32.0 comunidade online real: clãs/chat/ranked opt-in.
         online_community: { clans: true, clan_chat_moderated: true,
           clan_capacity: CLAN_CAPACITY, ranked_online: true,
@@ -4713,7 +6131,9 @@ function createApp(config) {
           'chat_contextual_baloes',
           'public_beta_1_0', 'jornada_estreia', 'auditoria_acessibilidade',
           'comunidade_viva', 'evento_comunitario_semanal', 'objetivo_global',
-          'cla_online', 'chat_cla_moderado', 'ranked_online_seguro'],
+          'cla_online', 'chat_cla_moderado', 'ranked_online_seguro',
+          'painel_gm_rbac', 'auditoria_hash_chain', 'tickets_suporte',
+          'anuncios_in_game', 'moderacao_gm'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
@@ -4733,6 +6153,7 @@ function createApp(config) {
       return { status: 200, body: { status: 'ok', version: VERSION, time: nowIso(),
         server_id: config.serverId, server_name: config.serverName,
         database: db.kind, payments_enabled: false,
+        gm_panel: true, support_tickets: true,
         maintenance: Boolean(config.maintenanceMode),
         min_client_version: '0.21.0',
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -4777,6 +6198,21 @@ function createApp(config) {
         character.id, { week_key: weekKey, event_id: event.id, amount: stored }, ip);
       return { status: 200, body: { community: await communityStatus(character.id),
         duplicate_safe: true } };
+    }
+
+    // 0.33.0 anúncios ativos (público, sem dados pessoais) e shell do
+    // painel GM (sem dados; tudo exige login admin via API).
+    if (method === 'GET' && url.pathname === '/api/announcements') {
+      return { status: 200, body: { announcements: await activeAnnouncements() } };
+    }
+    if (method === 'GET' && (url.pathname === '/admin' || url.pathname === '/admin/')) {
+      return { status: 200, body: gmPage.HTML, content_type: 'text/html; charset=utf-8' };
+    }
+    if (method === 'GET' && url.pathname === '/admin/app.js') {
+      return { status: 200, body: gmPage.JS, content_type: 'text/javascript; charset=utf-8' };
+    }
+    if (method === 'GET' && url.pathname === '/admin/styles.css') {
+      return { status: 200, body: gmPage.CSS, content_type: 'text/css; charset=utf-8' };
     }
 
     // Alias sem prefixo: /supremes == /api/supremes (idem entitlements/payments).
@@ -4974,6 +6410,9 @@ function createApp(config) {
       if (seg.length === 3 && seg[2] === 'me' && method === 'GET') {
         return (await handleMyEntitlements(req, ip));
       }
+      if (seg.length === 3 && seg[2] === 'vip-trial' && method === 'POST') {
+        return (await handleVipTrial(req, body, ip));
+      }
       throw notFound('Rota');
     }
 
@@ -5083,6 +6522,11 @@ function createApp(config) {
       if (seg.length === 3 && seg[2] === 'visibility' && method === 'POST') return (await handleRankedVisibility(req, body, ip));
       throw notFound('Rota');
     }
+    // 0.33.0 suporte: tickets do jogador + anúncios ativos.
+    if (seg[1] === 'support' && seg[2] === 'tickets') {
+      return (await handleSupportTickets(req, method, seg, body, url, ip));
+    }
+
     if (seg[1] === 'notifications') {
       if (seg.length === 2 && method === 'GET') return (await handleNotificationsGeneral(req, url));
       if (seg.length === 3 && seg[2] === 'read-all' && method === 'POST') {
@@ -5097,7 +6541,7 @@ function createApp(config) {
     // administração
     if (seg[1] === 'admin') {
       if (seg.length === 3 && seg[2] === 'metrics' && method === 'GET') {
-        requireAdmin(req);
+        await requireAdmin(req, 'metrics.read', ip);
         return { status: 200, body: { version: VERSION,
           uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
           database: db.kind, maintenance: Boolean(config.maintenanceMode),
@@ -5110,7 +6554,7 @@ function createApp(config) {
           supremes_claimed_official: metrics.supremes_claimed_official } };
       }
       if (seg.length === 3 && seg[2] === 'users' && method === 'GET') {
-        requireAdmin(req);
+        await requireAdmin(req, 'players.read', ip);
         const search = (url.searchParams.get('search') || '').trim();
         const users = search
           ? (await db.all(`SELECT * FROM users
@@ -5122,7 +6566,7 @@ function createApp(config) {
         return (await handleAdminBan(req, seg[3], body, ip));
       }
       if (seg.length === 5 && seg[2] === 'users' && seg[4] === 'unban' && method === 'POST') {
-        return (await handleAdminUnban(req, seg[3], ip));
+        return (await handleAdminUnban(req, seg[3], ip, body));
       }
       if (seg.length === 5 && seg[2] === 'users' && seg[4] === 'flag' && method === 'POST') {
         return (await handleAdminFlag(req, seg[3], body, ip));
@@ -5158,7 +6602,7 @@ function createApp(config) {
         return (await handleAdminChat(req, 'treasury', body, ip, null));
       }
       if (seg.length === 3 && seg[2] === 'flags' && method === 'GET') {
-        requireAdmin(req);
+        await requireAdmin(req, 'players.read', ip);
         const userId = url.searchParams.get('user_id');
         const rows = userId
           ? (await db.all('SELECT * FROM flags WHERE user_id = ? ORDER BY created_at DESC LIMIT 100', [userId]))
@@ -5175,7 +6619,7 @@ function createApp(config) {
         };
       }
       if (seg.length === 3 && seg[2] === 'audit' && method === 'GET') {
-        requireAdmin(req);
+        await requireAdmin(req, 'audit.read', ip);
         const limit = Math.min(200, Math.max(1,
           Number.parseInt(url.searchParams.get('limit'), 10) || 50));
         const action = url.searchParams.get('action');
@@ -5195,6 +6639,91 @@ function createApp(config) {
             })),
           },
         };
+      }
+      // ----- 0.33.0 GM/Concierge -----
+      if (seg[2] === 'auth' && seg[3] === 'login' && method === 'POST' && seg.length === 4) {
+        return (await handleAdminLogin(req, body, ip));
+      }
+      if (seg[2] === 'auth' && seg[3] === 'logout' && method === 'POST' && seg.length === 4) {
+        return (await handleAdminLogout(req, ip));
+      }
+      if (seg[2] === 'auth' && seg[3] === 'me' && method === 'GET' && seg.length === 4) {
+        const actor = await requireAdmin(req, null, ip);
+        return { status: 200, body: { admin: gmActorView(actor),
+          payments_enabled: false, version: VERSION } };
+      }
+      if (seg[2] === 'gm') {
+        if (seg.length === 4 && seg[3] === 'dashboard' && method === 'GET') {
+          return (await handleGmDashboard(req, ip));
+        }
+        if (seg.length === 4 && seg[3] === 'players' && method === 'GET') {
+          return (await handleGmPlayers(req, url, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'players' && method === 'GET') {
+          return (await handleGmPlayerDetail(req, seg[4], ip));
+        }
+        if (seg.length === 6 && seg[3] === 'players' && method === 'POST'
+          && ['ban', 'unban', 'mute', 'unmute', 'flag'].includes(seg[5])) {
+          const actor = await requireAdmin(req, 'players.moderate', ip);
+          requireReasonConfirm(body);
+          if (seg[5] === 'ban') return (await handleAdminBan(req, seg[4], body, ip, actor));
+          if (seg[5] === 'unban') return (await handleAdminUnban(req, seg[4], ip, body, actor));
+          if (seg[5] === 'flag') {
+            return (await handleAdminFlag(req, seg[4], {
+              flag_type: body.flag_type || 'revisao_gm',
+              severity: body.severity || 'medium',
+              character_id: body.character_id, reason: body.reason,
+              details: body.details,
+            }, ip, actor));
+          }
+          return (await handleAdminChat(req, seg[5], body, ip, seg[4], actor));
+        }
+        if (seg.length === 4 && seg[3] === 'rewards' && method === 'POST') {
+          return (await handleGmReward(req, body, ip));
+        }
+        if (seg.length === 4 && seg[3] === 'supremes' && method === 'GET') {
+          return (await handleGmSupremes(req, url, ip));
+        }
+        if (seg.length === 6 && seg[3] === 'supremes' && method === 'POST'
+          && ['revoke', 'restore', 'transfer'].includes(seg[5])) {
+          return (await handleGmSupremeAction(req, seg[4], seg[5], body, ip));
+        }
+        if (seg.length === 4 && seg[3] === 'listings' && method === 'GET') {
+          return (await handleGmListings(req, url, ip));
+        }
+        if (seg.length === 6 && seg[3] === 'auctions' && seg[5] === 'cancel'
+          && method === 'POST') {
+          return (await handleGmCancelAuction(req, seg[4], body, ip));
+        }
+        if (seg.length === 6 && seg[3] === 'market' && seg[5] === 'cancel'
+          && method === 'POST') {
+          return (await handleGmCancelMarket(req, seg[4], body, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'entitlements' && seg[4] === 'revoke'
+          && method === 'POST') {
+          return (await handleGmRevokeEntitlement(req, body, ip));
+        }
+        if (seg[3] === 'announcements') {
+          return (await handleGmAnnouncements(req, method, seg, body, ip));
+        }
+        if (seg[3] === 'tickets') {
+          return (await handleGmTickets(req, method, seg, body, url, ip));
+        }
+        if (seg.length === 6 && seg[3] === 'flags' && seg[5] === 'resolve'
+          && method === 'POST') {
+          return (await handleGmFlagResolve(req, seg[4], body, ip));
+        }
+        if (seg.length === 4 && seg[3] === 'audit' && method === 'GET') {
+          return (await handleGmAudit(req, url, ip, false));
+        }
+        if (seg.length === 5 && seg[3] === 'audit' && seg[4] === 'verify'
+          && method === 'GET') {
+          return (await handleGmAudit(req, url, ip, true));
+        }
+        if (seg[3] === 'admins') {
+          return (await handleGmAdmins(req, method, seg, body, ip));
+        }
+        throw notFound('Rota GM');
       }
       throw notFound('Rota');
     }
@@ -5321,6 +6850,25 @@ function createApp(config) {
       const result = isHealth
         ? await route(req, url, body, ip)
         : await enqueue(() => route(req, url, body, ip));
+      if (result.content_type) {
+        const text = String(result.body);
+        res.writeHead(result.status, {
+          'Content-Type': result.content_type,
+          'Content-Length': Buffer.byteLength(text),
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self'; "
+            + "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            + "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+          'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+          ...(config.isProduction
+            ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
+        });
+        res.end(text);
+        return;
+      }
       sendJson(req, res, result.status, result.body);
     } catch (err) {
       if (err instanceof ApiError) {

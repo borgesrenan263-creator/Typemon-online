@@ -51,6 +51,17 @@ const PRODUCTS = Object.freeze([
 
 const PRODUCT_BY_ID = new Map(PRODUCTS.map((p) => [p.id, p]));
 
+// Regra Renan 2026-12-27 19:46 WET: VIP teste grátis = 1 dia, uma única
+// vez por conta (anti-abuso no backend). Fundador: NENHUM dia grátis —
+// só pagando R$ 100 quando o checkout oficial ativar. Códigos internos
+// de teste não são benefício público.
+const VIP_TRIAL = Object.freeze({
+  id: 'vip_trial_1', name: 'VIP teste — 1 dia', kind: 'vip',
+  duration_days: 1, permanent: false, price_cents: 0, currency: 'BRL',
+  trial: true, once_per_account: true,
+});
+const FOUNDER_TRIAL_DAYS = 0;
+
 // Origens de concessão aceites hoje. 'future_provider' existe no schema
 // para o futuro, mas é recusado nas rotas enquanto pagamentos estiverem
 // desativados.
@@ -72,7 +83,11 @@ function publicCatalog() {
   return {
     payments_enabled: PAYMENTS_ENABLED,
     currency: 'BRL',
+    vip_trial: { ...VIP_TRIAL, price_brl: 'R$ 0,00 (teste 1 dia, 1x por conta)',
+      payments_enabled: PAYMENTS_ENABLED, purchasable: false },
+    founder_trial_days: FOUNDER_TRIAL_DAYS,
     products: PRODUCTS.map((p) => ({
+      trial_days: p.kind === 'founder' ? FOUNDER_TRIAL_DAYS : null,
       ...p,
       price_brl: formatPriceBrl(p.price_cents),
       payments_enabled: PAYMENTS_ENABLED,
@@ -88,4 +103,6 @@ module.exports = {
   ALLOWED_GRANT_SOURCES,
   getProduct,
   publicCatalog,
+  VIP_TRIAL,
+  FOUNDER_TRIAL_DAYS,
 };

@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.32.0
+# Typemon Online — Backend 0.33.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -50,7 +50,19 @@ e ranked online seguro (`/api/ranked/leaderboard` +
 Prismas, tabela `ranked_visibility`), bloco `online_community` no
 `/api/status` e evento comunitário com progresso/restante/fim da
 semana. RGPD exporta clã/chat/ranked e apagar conta sai dos clãs.
-Detalhe em `docs/comunidade-online-0.32.md`.
+Detalhe em `docs/comunidade-online-0.32.md`. Na **0.33.0**
+(GM/concierge seguro; live 0.32.0 verificado 2026-12-27 19:37 WET):
+painel web GM em `/admin` (shell sem dados/segredos), RBAC
+owner/gm/moderador/suporte/leitura com sessões admin separadas
+(8 h), `ADMIN_TOKEN` como bootstrap owner, dashboard/busca/detalhe,
+moderação com motivo+confirmação, recompensas virtuais idempotentes
+com limites por papel, Supremos revogar/transferir, cancelar
+leilão/Market fraudulento com escrow, entitlements conceder/revogar,
+anúncios in-game, tickets de suporte jogador↔GM, alertas
+anti-fraude e auditoria GM append-only com hash-chain verificável.
+Moeda real oficial **BRL/R$** (VIP R$ 10/7d, R$ 30/30d, Fundador
+R$ 100 — referência); checkout/Pix continuam desligados.
+Detalhe em `docs/gm-concierge-0.33.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.
@@ -448,7 +460,7 @@ local basta correr sem `DATABASE_URL` (SQLite em `server/data/`).
 - Rate limit em memória, por processo e por IP (em produção usa o IP real
   de `x-forwarded-for` atrás do proxy do Render; com várias instâncias o
   limite seria por instância).
-- Um único token de admin partilhado (sem contas de moderadores nem papéis).
+- Admin com RBAC por utilizador/papel (0.33.0); `ADMIN_TOKEN` fica só como bootstrap owner — criar utilizadores no painel e não partilhar o token.
 - Sem dinheiro real: qualquer venda futura de Prismas/VIP/Fundador exige
   provedor de pagamento oficial e regularização antes de ativar. O leilão
   é só entre jogadores, em Prismas virtuais; a taxa de 5% vai para a

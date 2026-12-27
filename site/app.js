@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.32.0): liga botões só ao que
+// Página oficial do Typemon Online (0.33.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.32.0";
+  var CLIENT_VERSION = "0.33.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -98,6 +98,14 @@
     if (statusText && data.online_community && data.online_community.clans) {
       statusText.textContent += " ◆ Clã online real + ranked seguro " +
         "(leaderboard só com opt-in, sem Prismas em jogo, sem jogadores fictícios).";
+    }
+    if (statusText && data.gm && data.gm.panel) {
+      statusText.textContent += " 🎫 Suporte GM: painel seguro, tickets " +
+        "e anúncios in-game (Prismas virtuais, dinheiro real desligado).";
+    }
+    if (statusText && data.announcements && data.announcements.length) {
+      statusText.textContent += " 📣 Anúncio da equipa: " +
+        data.announcements[0].title + ".";
     }
     if (statusText && data.world_presence && data.world_presence.positions) {
       statusText.textContent += " 👥 Mundo habitado: treinadores reais " +

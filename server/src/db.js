@@ -358,7 +358,7 @@ CREATE TABLE IF NOT EXISTS vip_entitlements (
   id              TEXT PRIMARY KEY,
   user_id         TEXT NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
   character_id    TEXT REFERENCES characters (id) ON DELETE SET NULL,
-  product_id      TEXT NOT NULL CHECK (product_id IN ('vip_7', 'vip_30')),
+  product_id      TEXT NOT NULL CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1')),
   status          TEXT NOT NULL DEFAULT 'active'
                   CHECK (status IN ('active', 'expired', 'revoked')),
   starts_at       TEXT NOT NULL,
@@ -404,7 +404,7 @@ CREATE TABLE IF NOT EXISTS entitlement_grants (
   user_id              TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   character_id         TEXT REFERENCES characters (id) ON DELETE SET NULL,
   product_id           TEXT NOT NULL
-                       CHECK (product_id IN ('vip_7', 'vip_30', 'founder_pack')),
+                       CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')),
   source               TEXT NOT NULL DEFAULT 'admin'
                        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
   external_ref         TEXT,
@@ -655,6 +655,118 @@ CREATE TABLE IF NOT EXISTS ranked_visibility (
   updated_at   TEXT NOT NULL
 );
 
+-- ===== 0.33.0: GM / Concierge seguro (RBAC, auditoria hash-chain,
+-- tickets de suporte, anúncios, estado GM de supremos) =====
+-- Dinheiro real DESLIGADO: nada aqui guarda dados de pagamento.
+-- Senhas admin: scrypt. Sessões admin: só hash SHA-256 do token.
+CREATE TABLE IF NOT EXISTS admin_users (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL CHECK (role IN ('owner','gm','moderador','suporte','leitura')),
+  status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  created_by    TEXT NOT NULL DEFAULT 'bootstrap',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  last_login_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_username ON admin_users (username);
+
+-- Sessão admin separada da sessão de jogador. admin_user_id NULL =
+-- sessão bootstrap (ADMIN_TOKEN do ambiente, papel owner).
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  id            TEXT PRIMARY KEY,
+  admin_user_id TEXT REFERENCES admin_users (id) ON DELETE CASCADE,
+  username      TEXT NOT NULL,
+  role          TEXT NOT NULL CHECK (role IN ('owner','gm','moderador','suporte','leitura')),
+  token_hash    TEXT NOT NULL UNIQUE,
+  created_at    TEXT NOT NULL,
+  expires_at    TEXT NOT NULL,
+  revoked_at    TEXT,
+  last_seen_at  TEXT,
+  ip            TEXT,
+  user_agent    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_user ON admin_sessions (admin_user_id);
+
+-- Auditoria GM append-only com hash-chain: cada linha liga à anterior
+-- (prev_hash/entry_hash, seq a partir de gm_audit_head). Sem endpoint
+-- de apagar/alterar; adulteração quebra a verificação da cadeia.
+CREATE TABLE IF NOT EXISTS gm_audit_head (
+  id        INTEGER PRIMARY KEY CHECK (id = 1),
+  last_seq  INTEGER NOT NULL DEFAULT 0,
+  last_hash TEXT NOT NULL DEFAULT 'GENESIS'
+);
+CREATE TABLE IF NOT EXISTS gm_audit_log (
+  id          TEXT PRIMARY KEY,
+  seq         INTEGER NOT NULL UNIQUE,
+  actor_id    TEXT,
+  actor_name  TEXT NOT NULL,
+  actor_role  TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  target_type TEXT,
+  target_id   TEXT,
+  reason      TEXT NOT NULL DEFAULT '',
+  before_json TEXT NOT NULL DEFAULT '{}',
+  after_json  TEXT NOT NULL DEFAULT '{}',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  ip          TEXT,
+  prev_hash   TEXT NOT NULL,
+  entry_hash  TEXT NOT NULL UNIQUE,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gm_audit_target ON gm_audit_log (target_type, target_id, seq);
+CREATE INDEX IF NOT EXISTS idx_gm_audit_action ON gm_audit_log (action, seq);
+
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  category     TEXT NOT NULL CHECK (category IN ('conta','bug','economia','moderacao','sugestao','outro')),
+  subject      TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','closed')),
+  assigned_to  TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  closed_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_user ON support_tickets (user_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tickets_status ON support_tickets (status, updated_at);
+
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+  id          TEXT PRIMARY KEY,
+  ticket_id   TEXT NOT NULL REFERENCES support_tickets (id) ON DELETE CASCADE,
+  author_type TEXT NOT NULL CHECK (author_type IN ('user','admin')),
+  author_id   TEXT,
+  author_name TEXT NOT NULL DEFAULT '',
+  body        TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_messages ON support_ticket_messages (ticket_id, created_at);
+
+CREATE TABLE IF NOT EXISTS announcements (
+  id         TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  starts_at  TEXT NOT NULL,
+  ends_at    TEXT NOT NULL,
+  enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_announcements_window ON announcements (enabled, starts_at, ends_at);
+
+-- Estado GM sobre exemplar supremo (revogação sem mexer no CHECK antigo
+-- de supreme_instances nem no supply: claimed_count nunca desce).
+CREATE TABLE IF NOT EXISTS gm_supreme_state (
+  instance_id TEXT PRIMARY KEY REFERENCES supreme_instances (id) ON DELETE CASCADE,
+  state       TEXT NOT NULL DEFAULT 'owned' CHECK (state IN ('owned','revoked')),
+  reason      TEXT NOT NULL DEFAULT '',
+  updated_by  TEXT NOT NULL DEFAULT 'admin',
+  updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS local_imports (
   character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
   user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -672,6 +784,8 @@ const PG_SCHEMA = SCHEMA
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users (lower(username));')
   .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);',
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (lower(email));')
+  .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_username ON admin_users (username);',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_username ON admin_users (lower(username));')
   .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_name ON characters (user_id, name);',
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_name ON characters (user_id, lower(name));');
 
@@ -775,6 +889,63 @@ class SqliteDb {
     addCol('presence', 'pos_x', 'pos_x REAL');
     addCol('presence', 'pos_y', 'pos_y REAL');
     addCol('presence', 'activity', "activity TEXT NOT NULL DEFAULT 'explorar'");
+    // 0.33.0 GM: quem resolveu a flag (aditivo).
+    addCol('flags', 'resolved_by', 'resolved_by TEXT');
+    // 0.33.0 VIP teste 1 dia: alargar CHECK product_id (rebuild idempotente
+    // só quando a tabela antiga ainda não conhece 'vip_trial_1').
+    const rebuildForTrial = (table, createSql, columns) => {
+      const row = this.raw.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      ).get(table);
+      if (!row || String(row.sql).includes('vip_trial_1')) return;
+      this.raw.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        this.raw.exec('BEGIN IMMEDIATE;');
+        this.raw.exec(`ALTER TABLE ${table} RENAME TO ${table}_pre_trial;`);
+        this.raw.exec(createSql);
+        this.raw.exec(`INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${table}_pre_trial;`);
+        this.raw.exec(`DROP TABLE ${table}_pre_trial;`);
+        this.raw.exec('COMMIT;');
+      } catch (err) {
+        try { this.raw.exec('ROLLBACK;'); } catch { /* sem transação */ }
+        throw err;
+      } finally {
+        this.raw.exec('PRAGMA foreign_keys = ON;');
+      }
+    };
+    rebuildForTrial('vip_entitlements', `CREATE TABLE vip_entitlements (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+      character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+      product_id TEXT NOT NULL CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1')),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'revoked')),
+      starts_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'admin'
+        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+      external_ref TEXT, idempotency_key TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+      'id, user_id, character_id, product_id, status, starts_at, expires_at, source, external_ref, idempotency_key, metadata_json, created_at, updated_at');
+    this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_vip_entitlements_status_expires
+      ON vip_entitlements (status, expires_at)`);
+    rebuildForTrial('entitlement_grants', `CREATE TABLE entitlement_grants (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+      product_id TEXT NOT NULL
+        CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')),
+      source TEXT NOT NULL DEFAULT 'admin'
+        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+      external_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE,
+      duration_days INTEGER CHECK (duration_days IS NULL OR duration_days > 0),
+      resulting_expires_at TEXT,
+      founder_serial INTEGER CHECK (founder_serial IS NULL OR founder_serial >= 1),
+      metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)`,
+      'id, user_id, character_id, product_id, source, external_ref, idempotency_key, duration_days, resulting_expires_at, founder_serial, metadata_json, created_at');
+    this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_entitlement_grants_user
+      ON entitlement_grants (user_id, created_at)`);
+    this.raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_entitlement_grants_external_ref
+      ON entitlement_grants (external_ref) WHERE external_ref IS NOT NULL`);
     this.raw.exec("UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''");
   }
 
@@ -860,6 +1031,25 @@ class PostgresDb {
         await this.pool.query('ALTER TABLE presence ADD COLUMN IF NOT EXISTS pos_x DOUBLE PRECISION');
         await this.pool.query('ALTER TABLE presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION');
         await this.pool.query("ALTER TABLE presence ADD COLUMN IF NOT EXISTS activity TEXT NOT NULL DEFAULT 'explorar'");
+        await this.pool.query('ALTER TABLE flags ADD COLUMN IF NOT EXISTS resolved_by TEXT');
+        // 0.33.0 VIP teste 1 dia: alargar CHECK product_id no Postgres
+        // (idempotente: só troca se ainda não conhecer 'vip_trial_1').
+        for (const [table, check] of [
+          ['vip_entitlements', "product_id IN ('vip_7', 'vip_30', 'vip_trial_1')"],
+          ['entitlement_grants', "product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')"],
+        ]) {
+          const existing = await this.pool.query(
+            `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
+             WHERE conrelid = $1::regclass AND contype = 'c'
+               AND pg_get_constraintdef(oid) LIKE '%product_id%'`, [table]);
+          if (existing.rows.some((r) => String(r.def).includes('vip_trial_1'))) continue;
+          for (const row of existing.rows) {
+            await this.pool.query(
+              `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS "${row.conname}"`);
+          }
+          await this.pool.query(
+            `ALTER TABLE ${table} ADD CONSTRAINT ${table}_product_id_trial_check CHECK (${check})`);
+        }
         await this.pool.query(
           "UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''",
         );

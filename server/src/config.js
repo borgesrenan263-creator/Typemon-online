@@ -104,12 +104,17 @@ function loadConfig(overrides = {}) {
     adminToken: overrides.adminToken !== undefined
       ? overrides.adminToken
       : (env.TYPEMON_ADMIN_TOKEN || env.ADMIN_TOKEN || null),
+    // 0.33.0 GM: sessão admin separada, curta (8h por omissão).
+    adminSessionTtlSeconds: overrides.adminSessionTtlSeconds !== undefined
+      ? overrides.adminSessionTtlSeconds
+      : parseTtlSeconds(env.TYPEMON_ADMIN_SESSION_TTL, 8 * 3600),
     bodyLimitBytes: overrides.bodyLimitBytes !== undefined
       ? overrides.bodyLimitBytes
       : parsePositiveInt(env.BODY_LIMIT_BYTES, 256 * 1024),
     // Limites básicos anti-abuso (por IP, janela deslizante).
     rateLimits: {
       login: { max: 30, windowMs: 15 * 60 * 1000 },
+      adminLogin: { max: 10, windowMs: 15 * 60 * 1000 },
       register: { max: 20, windowMs: 60 * 60 * 1000 },
       ...(overrides.rateLimits || {}),
     },

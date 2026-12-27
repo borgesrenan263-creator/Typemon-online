@@ -4,6 +4,23 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.33.0] — GM/Concierge seguro
+- Live verificado só leitura: 19:36 WET ainda **0.31.0**; 19:37 já
+  **0.32.0** (redeploy entrou, Postgres, pagamentos desativados,
+  online 0). 0.33.0 após push+redeploy.
+- **Painel GM web `/admin`**: RBAC owner/gm/moderador/suporte/leitura,
+  sessões admin 8 h, ADMIN_TOKEN bootstrap owner, dashboard/busca/
+  detalhe, moderação com motivo+confirmação, recompensas virtuais
+  idempotentes com limites, Supremos revogar/transferir, cancelar
+  leilão/Market com escrow, entitlements, anúncios in-game, tickets
+  jogador↔GM, alertas anti-fraude, auditoria append-only hash-chain.
+- Moeda oficial **BRL/R$** (VIP R$ 10/7d, R$ 30/30d, Fundador R$ 100
+  referência); **VIP teste 1 dia/1x por conta; Fundador sem grátis**.
+  Dinheiro real desligado. Save v23, kits 0.33, site GM/BRL.
+  Detalhe em `docs/gm-concierge-0.33.md`.
+- Próximo: 0.34 ledger Prisma (BRL), 0.35 pagamento oficial desenhado
+  atrás de `payments_disabled` (sandbox/mock).
+
 ## [0.32.0] — Comunidade Online Real + Lançamento
 - Live verificado só leitura: 19:21 WET ainda **0.30.0** após o
   push 0.31.0 `8d37d7c`; 19:33 já **0.31.0** (redeploy ~19:21,
