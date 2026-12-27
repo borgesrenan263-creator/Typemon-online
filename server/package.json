@@ -1,5 +1,5 @@
 {
-  "description": "Backend do Typemon Online 0.26.0: contas/token, personagem, captura oficial no mundo (servidor rola encontro e cada tentativa, Supremo atómico), carteira ledger, presença/chat moderado/PvP/trocas dupla confirmação, Market/leilão escrow taxa 5% Prismas virtuais, VIP/Fundador pré-lançamento (pagamentos desativados), status/métricas/manutenção. SQLite dev; Postgres via DATABASE_URL (Render/Neon). RGPD exportação/apagamento. Recompensa por voto TopIdle via webhook assinado (prêmio virtual).",
+  "description": "Backend do Typemon Online 0.27.0: contas/token, personagem, captura oficial no mundo (servidor rola encontro e cada tentativa, Supremo atómico), carteira ledger, presença/chat moderado/PvP/trocas dupla confirmação, Market/leilão escrow taxa 5% Prismas virtuais, VIP/Fundador pré-lançamento (pagamentos desativados), status/métricas/manutenção. SQLite dev; Postgres via DATABASE_URL (Render/Neon). RGPD exportação/apagamento. Recompensa por voto TopIdle via webhook assinado (prêmio virtual).",
   "engines": {
     "node": "24.x"
   },
@@ -10,7 +10,7 @@
     "test": "node --test"
   },
   "type": "commonjs",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "dependencies": {
     "pg": "^8.23.1"
   }

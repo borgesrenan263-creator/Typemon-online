@@ -1,14 +1,18 @@
-# Blueprint do Render — Typemon Online 0.26.0 (backend + página oficial)
+# Blueprint do Render — Typemon Online 0.27.0 (backend + página oficial)
 # Guia completo em português: docs/lancamento-online-0.24.md
 #
 # Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
 # Render no momento do deploy (sync: false) e ficam só no painel do Render.
 # Nada aqui foi publicado pelo Jarvis: contas/deploy são do Renan.
-# 0.26.0: branch/autoDeploy explícitos — o live ficou em 0.11.0 após o
-# push ae56c1a (sem redeploy); se o serviço foi criado à mão (não via
-# Blueprint), confirmar também no painel: Settings > Build & Deploy >
-# Auto-Deploy=Yes, branch=main, Root Directory=server, depois
-# Manual Deploy > Deploy latest commit e verificar /health.
+# 0.27.0: branch/autoDeploy explícitos. Diagnóstico 2026-12-27: às 18:07
+# o live ainda era 0.25.0 após o push 0.26.0 (2ca5753); às 18:10-18:12
+# já respondia 0.26.0 (uptime 7s->136s) — redeploy entrou atrasado
+# (auto-deploy lento ou Manual Deploy do coordenador). Confirmar no
+# painel para a 0.27 não ficar à espera (Renan/coordenador):
+# Settings > Build & Deploy > Auto-Deploy=Yes, Branch=main,
+# Root Directory=server, Build=npm ci --omit=dev, Start=npm start,
+# Health=/health; depois Manual Deploy > Deploy latest commit e
+# verificar /health -> 0.27.0. Guia: docs/lancamento-topidle-social-0.27.md
 services:
   - type: web
     name: typemon-online-server

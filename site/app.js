@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.26.0): liga botões só ao que
+// Página oficial do Typemon Online (0.27.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.26.0";
+  var CLIENT_VERSION = "0.27.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -68,7 +68,14 @@
     } else {
       statusText.textContent =
         "Servidor Galático no ar (v" + data.version + ") • " +
-        (data.online || 0) + " jogador(es) online • captura oficial ligada.";
+        (data.online || 0) + " jogador(es) online • captura oficial, " +
+        "presença, chat moderado, PvP, trocas e Market ligados.";
+    }
+    // 0.27.0: TopIdle honesto a partir do status (sem URL inventada).
+    if (data.topidle && statusText) {
+      statusText.textContent += data.topidle.configured
+        ? " Voto TopIdle com recompensa virtual ligado."
+        : " TopIdle preparado, cadastro por fazer — votar será bónus virtual.";
     }
     return true;
   }

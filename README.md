@@ -7,7 +7,7 @@ biomas vivos, captura e evolui **180 espécies** em 60 famílias, vence
 ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 
 🌌 **Backend oficial LIVE:** https://typemon-online-server.onrender.com
-(`GET /health` · `GET /api/status` live 0.25.0 verificado a 2026-12-27; 0.26.0 após o próximo push)
+(`GET /health` · `GET /api/status` live **0.26.0** verificado a 2026-12-27 18:12 WET; 0.27.0 após o próximo push+redeploy)
 
 > **Sem dinheiro real.** Prismas são moeda virtual do jogo; compras,
 > vendas e pagamentos reais estão desativados. Arte, código, nomes e
@@ -29,10 +29,12 @@ ginásios e a Torre Prisma, e joga online no servidor **Galático**.
   diárias/semanais, Temporada Prisma mensal, Torre de 20 andares,
   objetivos semanais, conquistas e coleções — **retenção sem FOMO**
   (recompensas completas são entregues automaticamente na virada).
-- **Online Galático:** contas, presença, chat moderado, PvP amigável,
-  trocas com dupla confirmação, Market e leilão entre jogadores com
-  escrow, Supremos de edição limitada com serial global e **captura
-  oficial anti-forja** (o servidor rola encontro e cada tentativa).
+- **Online Galático:** contas, presença por bioma, chat moderado com
+  frases rápidas, PvP amigável, trocas com dupla confirmação, Market e
+  leilão entre jogadores com escrow, notificações com atalho,
+  confirmação em 2 toques nas ações de economia, Supremos de edição
+  limitada com serial global e **captura oficial anti-forja** (o
+  servidor rola encontro e cada tentativa).
 - **Acessível e uma-mão:** menu pelo polegar, daltonismo com padrões,
   alto contraste, texto escalável, legendas de sons, reduzir
   efeitos/flashes, tutorial guiado pulável e ajuda contextual.
@@ -88,13 +90,13 @@ só no painel do provedor.
 3. Preencher no painel: `DATABASE_URL` (Neon) e guardar o
    `ADMIN_TOKEN` gerado num gestor de senhas. `PUBLIC_SITE_URL` e
    `ALLOWED_ORIGINS` quando o endereço oficial do site existir.
-4. Confirmar `GET /health` → `version: 0.26.0` e `GET /api/status` → 200,
+4. Confirmar `GET /health` → `version: 0.27.0` e `GET /api/status` → 200,
    `payments_enabled: false`, `database: postgres`.
 5. Pushes para `main` redeployam automaticamente no Render.
 
 Guia completo e runbook: `docs/hospedagem-render.md` e
 `docs/lancamento-online-0.24.md`. Checklist TopIdle:
-`docs/topidle-0.25/checklist-lancamento.md`.
+`docs/topidle-0.27/checklist-lancamento.md`.
 
 > O plano grátis do Render dorme após ~15 min sem uso; o primeiro
 > pedido pode demorar ~1 min a acordar o serviço.
@@ -108,8 +110,11 @@ Guia completo e runbook: `docs/hospedagem-render.md` e
 - ✅ **0.26.0** — online público validado: compatibilidade/cold start,
   onboarding, README/site em SVG (push só-texto sem imagens quebradas),
   `autoDeploy` explícito no Blueprint
-- ⏳ Redeploy Render 0.26.0 (live já 0.25.0) → validação 2 aparelhos
-- ⏳ Cadastro TopIdle + recompensa por voto (webhook já pronto)
+- ✅ **0.27.0** — lançamento TopIdle (kit final, URL oficial, checklist)
+  + social polish (presença/chat/PvP/trocas/Market/notificações,
+  confirmação 2 toques, fetch por página); live 0.26.0 validado
+- ⏳ Push+redeploy Render 0.27.0 → validação 2 aparelhos
+- ⏳ Site público/domínio + cadastro TopIdle + voto de teste (webhook pronto)
 - ⏳ Guildas/ranked online reais, novas famílias/biomas sazonais
 - ⏳ Play Store (conta de desenvolvedor e keystore de release do autor)
 

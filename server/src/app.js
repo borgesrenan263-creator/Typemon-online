@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.26.0';
+const VERSION = '0.27.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -4003,7 +4003,24 @@ function createApp(config) {
         maintenance: Boolean(config.maintenanceMode),
         public_site_url: config.publicSiteUrl || null,
         topidle: { configured: Boolean(config.topidle && config.topidle.webhookSecret),
-          game_id_configured: Boolean(config.topidle && config.topidle.gameId) },
+          game_id_configured: Boolean(config.topidle && config.topidle.gameId),
+          // 0.27.0 kit final: prémio virtual público (sem segredos).
+          reward: { prismas: (config.topidle && config.topidle.rewardPrismas) || 5,
+            item: (config.topidle && config.topidle.rewardItem) || 'isca',
+            item_quantity: (config.topidle && config.topidle.rewardItemQuantity) || 1,
+            virtual_only: true },
+          vote_note: 'Votar é bónus com recompensa virtual; nunca é preciso votar para jogar. Sem cadastro, nenhum URL é anunciado.' },
+        // 0.27.0 social polish: limites públicos p/ cliente/site honestos.
+        social: {
+          presence_ttl_seconds: (config.limits && config.limits.presenceTtlSeconds) || 90,
+          chat_max_length: (config.limits && config.limits.chatMaxLength) || 280,
+          chat_moderated: true, chat_links_allowed: false,
+          pvp_friendly: true, pvp_prismas_at_stake: false,
+          trades_double_confirmation: true,
+          market_fee_percent: (config.limits && config.limits.marketFeePercent) || 5,
+          notifications: true,
+          note: 'Presença/chat/PvP/trocas/Market reais entre jogadores; nenhum jogador fictício.',
+        },
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4012,7 +4029,8 @@ function createApp(config) {
         features: ['contas', 'presenca', 'chat_moderado', 'pvp_amigavel',
           'trocas_dupla_confirmacao', 'market_escrow', 'leilao',
           'captura_oficial', 'supremos_serial_global', 'notificacoes',
-          'rgpd_export_delete', 'topidle_webhook'],
+          'rgpd_export_delete', 'topidle_webhook',
+          'social_polish_confirmacao_2_toques', 'topidle_kit_final'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }

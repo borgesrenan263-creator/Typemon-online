@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.26.0');
+    assert.equal(st.json.version, '0.27.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -72,11 +72,23 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.ok(st.json.features.includes('captura_oficial'));
     assert.ok(st.json.features.includes('chat_moderado'));
     assert.match(st.json.cold_start_note, /dorme/);
+    // 0.27.0 social polish + TopIdle kit final (público, sem segredos).
+    assert.equal(st.json.social.presence_ttl_seconds, 90);
+    assert.equal(st.json.social.chat_max_length, 280);
+    assert.equal(st.json.social.chat_links_allowed, false);
+    assert.equal(st.json.social.pvp_prismas_at_stake, false);
+    assert.equal(st.json.social.trades_double_confirmation, true);
+    assert.equal(st.json.social.market_fee_percent, 5);
+    assert.equal(st.json.topidle.reward.prismas, 5);
+    assert.equal(st.json.topidle.reward.virtual_only, true);
+    assert.match(st.json.topidle.vote_note, /bónus/);
+    assert.ok(st.json.features.includes('social_polish_confirmacao_2_toques'));
+    assert.ok(!JSON.stringify(st.json).includes('WEBHOOK_SECRET'));
     assert.equal(st.headers.get('x-content-type-options'), 'nosniff');
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.26.0');
+    assert.equal(health.json.version, '0.27.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }

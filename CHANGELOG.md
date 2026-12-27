@@ -4,6 +4,23 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.27.0] — Lançamento TopIdle + Online Social Polish
+- Live verificado só leitura: 18:07 ainda **0.25.0** após push 0.26.0
+  `2ca5753`; 18:10–18:12 já **0.26.0** (`/health`+`/api/status` 200,
+  Postgres, captura oficial, pagamentos desativados) — redeploy entrou
+  durante o sprint. Diagnóstico autoDeploy em
+  `docs/lancamento-topidle-social-0.27.md`.
+- Kit TopIdle final (`docs/topidle-0.27/`): URL oficial do backend,
+  prémio virtual 5 Prismas + 1× Isca Prisma, checklist de cadastro,
+  site configurável; sem cadastrar/pagar/segredos. Bugfix: voto sem
+  sessão já não manda nome do treinador como identificador.
+- Social polish no cliente: hub com próxima ação/badges/preferências,
+  presença por bioma, chat com frases rápidas/contador, PvP/trocas/
+  Market/notificações com estados vazios úteis e atalhos, confirmação
+  em 2 toques, fetch por página + throttle (cold start/bateria).
+  Save v17 aditivo.
+- `/api/status` com `social` (limites públicos) e `topidle.reward`.
+
 ## [0.26.0] — Online público validado + polish de lançamento
 - Live verificado só leitura: 17:53 ainda **0.11.0** (`/api/status`
   404), 17:58 já **0.25.0** (`/api/status` 200, captura oficial
