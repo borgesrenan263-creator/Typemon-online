@@ -406,7 +406,7 @@ test('0.34 abertura/migração sem perder nem duplicar + reembolsos mock', async
 
   // Status público anuncia ledger/recompensas sem segredos.
   const st = await req(ctx.base, 'GET', '/api/status');
-  assert.equal(st.json.version, '0.34.0');
+  assert.equal(st.json.version, '0.35.0');
   assert.equal(st.json.ledger_rewards.login_day_30_prismas, 10);
   assert.equal(st.json.ledger_rewards.vip_7_prisma_price, 10);
   assert.equal(st.json.topidle.reward.catchboll.item_id, 'ball_rara');

@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.34.0): liga botões só ao que
+// Página oficial do Typemon Online (0.35.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.34.0";
+  var CLIENT_VERSION = "0.35.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -109,6 +109,12 @@
         "(dia 30: Lendário S + 10 Prismas = VIP 7 dias), presença " +
         "ativa anti-AFK e voto com Catchboll; ledger Prisma em " +
         "dupla entrada (dinheiro real desligado).";
+    }
+    if (statusText && data.payments_design &&
+        data.payments_design.payments_disabled) {
+      statusText.textContent += " 🔒 Loja R$ em breve: catálogo BRL " +
+        "(VIP R$ 10/7d, R$ 30/30d, Fundador R$ 100) com pagamentos " +
+        "desativados — desenho sandbox/mock, nenhum botão cobra.";
     }
     if (statusText && data.announcements && data.announcements.length) {
       statusText.textContent += " 📣 Anúncio da equipa: " +

@@ -98,7 +98,7 @@ test('0.33 status/painel: shell sem dados, dashboard real vazio honesto', async 
   const ctx = await startApp();
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
-    assert.equal(st.json.version, '0.34.0');
+    assert.equal(st.json.version, '0.35.0');
     assert.equal(st.json.gm.panel, true);
     assert.equal(st.json.gm.rbac, true);
     assert.equal(st.json.gm.audit_hash_chain, true);

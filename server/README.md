@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.33.0
+# Typemon Online — Backend 0.35.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -62,7 +62,16 @@ anúncios in-game, tickets de suporte jogador↔GM, alertas
 anti-fraude e auditoria GM append-only com hash-chain verificável.
 Moeda real oficial **BRL/R$** (VIP R$ 10/7d, R$ 30/30d, Fundador
 R$ 100 — referência); checkout/Pix continuam desligados.
-Detalhe em `docs/gm-concierge-0.33.md`.
+Detalhe em `docs/gm-concierge-0.33.md`. Na **0.34.0** (ledger Prisma
++ recompensas; live 0.34.0 verificado 2026-12-27 20:19 WET): dupla
+entrada, calendário de login 30 dias, presença anti-AFK, voto com
+Catchboll e VIP 7 dias por 10 Prismas. Na **0.35.0** (pagamento
+oficial desenhado em sandbox/mock): catálogo BRL em breve, ordens/
+estados, webhook HMAC idempotente/anti-replay, crédito só pós-webhook
+ligado ao ledger, reembolso/chargeback mock, reconciliação/fecho e
+aba GM Pagamentos — **dinheiro real desligado**
+(`payments_disabled`), sandbox só local fora de produção.
+Detalhe em `docs/pagamentos-0.35.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.
@@ -121,12 +130,14 @@ npm test   # ou: node --test
 | `TRUST_PROXY` | ligado em produção | Confiar em `x-forwarded-for` (IP real atrás do proxy do Render) para rate limit/auditoria. |
 | `BODY_LIMIT_BYTES` | `262144` | Tamanho máximo do corpo JSON. |
 
-Pagamentos (futuro, **não lidas pelo código atual** — defini-las não ativa
-nada): `TYPEMON_PAYMENT_PROVIDER`, `TYPEMON_PAYMENT_PUBLIC_KEY`,
-`TYPEMON_PAYMENT_WEBHOOK_SECRET`. Só passam a existir quando houver
-regularização + provedor oficial e código novo de checkout/webhook com
-verificação de assinatura; até lá `payments_enabled` é constante `false`,
-sem env/override que o ligue, e nenhuma chave pessoal entra no servidor.
+Pagamentos reais (**desligados**): `payments_enabled` é constante
+`false`, sem env/override/cliente que o ligue. O desenho 0.35 tem
+sandbox mock **só local fora de produção**:
+`TYPEMON_PAYMENTS_SANDBOX_MOCK=1` + `TYPEMON_PAYMENT_WEBHOOK_SECRET`
+(segredo só do servidor de teste). Em produção a sandbox é sempre
+inativa — **não definir estas variáveis no Render**. Ativação real
+exige regularização + provedor oficial + código novo; nenhuma chave
+pessoal entra no servidor.
 
 Exemplo com admin ativado (gere um segredo longo e guarde-o fora do repo):
 
@@ -321,6 +332,10 @@ override liga pagamentos).
 | GET | `/api/entitlements/me` (alias `/api/me/entitlements`) | Meus entitlements: VIP ativo/tempo restante + Fundador/serial. Exige Bearer. |
 | POST | `/api/payments/webhook` | **Desativado**: 501 `payments_disabled`, corpo ignorado, nada é concedido. |
 | POST | `/api/payments/checkout` | **Desativado**: 501 `payments_disabled`. |
+| GET | `/api/payments/catalog` / `/api/payments/terms` | Catálogo BRL em breve + termos/checklist desenhados (público, sem cobrança). |
+| POST/GET | `/api/payments/sandbox/orders` (+`/:id/checkout|cancel`) | Ordens mock **só sandbox local fora de produção**; em produção 501. |
+| POST | `/api/payments/sandbox/webhook` | Webhook mock HMAC idempotente/anti-replay (só sandbox); crédito só aqui. |
+| GET/POST | `/api/admin/gm/payments*` | GM: ordens mock, reconciliação, fecho diário, export BRL, reversões (RBAC+auditado). |
 | POST | `/api/admin/entitlements/grant` | Admin: `{user_id, product_id, idempotency_key, source?: "admin"\|"test_code"\|"reward", external_ref?, character_id?, metadata?}`. 201 novo/renovação, 200 duplicado. `source: "future_provider"` → 501. |
 | POST | `/api/admin/users/:id/entitlements` | Idem, com `user_id` no caminho. |
 | GET | `/api/admin/entitlements?user_id=` | Admin: estado + histórico de concessões da conta (sem `user_id`, concessões recentes). |

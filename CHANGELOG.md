@@ -4,6 +4,24 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.35.0] — Pagamento oficial desenhado (sandbox/mock)
+- Live verificado só leitura: **0.34.0** a 2026-12-27 20:19 WET
+  (redeploy 0.34 entrou, Postgres, pagamentos desativados, online 0,
+  TopIdle ainda sem cadastro). 0.35.0 após push+redeploy.
+- **Dinheiro real DESLIGADO** (`payments_disabled` constante):
+  catálogo BRL em breve (Prismas R$ 10/30/60, VIP R$ 10/7d e
+  R$ 30/30d, Fundador R$ 100) com estimativas rotuladas, limites
+  18+/responsável e tetos R$ 200/dia e R$ 500/mês, sem loot box
+  paga, sem cash-out, sem promessa de ganho. Adaptador genérico de
+  provedor desenhado (sem contas/chaves/rede).
+- **Sandbox mock só local fora de produção**: ordens/estados,
+  idempotência, webhook HMAC anti-replay/idempotente, crédito só
+  pós-webhook ligado ao ledger, reembolso/chargeback com suspensão,
+  reconciliação/fecho/relatórios BRL mock, aba GM Pagamentos,
+  termos/privacidade RGPD+LGPD desenhados, loja R$ em breve no
+  cliente. Save v25, kits 0.35. Detalhe em `docs/pagamentos-0.35.md`.
+- Próximo: 0.36 mapa/biomas/design + preparação de lançamento.
+
 ## [0.34.0] — Ledger Prisma + Recompensas
 - Live verificado só leitura: **0.33.0** a 2026-12-27 19:54 WET
   (redeploy 0.33 entrou, Postgres, pagamentos desativados, online 0,

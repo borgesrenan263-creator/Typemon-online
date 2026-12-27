@@ -9,9 +9,10 @@ const catalog = require('./catalog');
 const gm = require('./gm');
 const gmPage = require('./gm_page');
 const ledger = require('./ledger');
+const payments = require('./payments');
 const crypto = require('node:crypto');
 
-const VERSION = '0.34.0';
+const VERSION = '0.35.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -4976,6 +4977,23 @@ function createApp(config) {
     const userFlags = await db.all(
       `SELECT flag_type, severity, created_by, created_at, resolved_at
        FROM flags WHERE user_id = ? ORDER BY created_at`, [user.id]);
+    // 0.35.0 ordens/consentimentos/reversões sandbox/mock do próprio
+    // (sem dados de cartão/Pix: não existem; dinheiro real desligado).
+    const paymentOrders = await db.all(
+      `SELECT id, product_id, kind, method, amount_cents, currency,
+         status, provider, created_at, paid_at, credited_at
+       FROM payment_orders WHERE user_id = ? ORDER BY created_at`,
+      [user.id]);
+    const paymentConsents = await db.all(
+      `SELECT order_id, age_18_or_guardian, terms_version,
+         refund_policy_version, privacy_version, accepted_at
+       FROM payment_consents WHERE user_id = ? ORDER BY accepted_at`,
+      [user.id]);
+    const paymentReversals = await db.all(
+      `SELECT order_id, kind, amount_cents, prismas_reversed,
+         prismas_shortfall, benefits_suspended, created_at
+       FROM payment_reversals WHERE user_id = ? ORDER BY created_at`,
+      [user.id]);
     await audit('user', user.id, 'privacy.data_export', 'user', user.id, {}, ip);
     return {
       status: 200,
@@ -5002,6 +5020,9 @@ function createApp(config) {
           messages: supportMessages.filter((m) => m.ticket_id === t.id),
         })),
         moderation_history: moderation, bans: userBans, flags: userFlags,
+        payment_orders_sandbox_mock: paymentOrders,
+        payment_consents: paymentConsents,
+        payment_reversals_sandbox_mock: paymentReversals,
         nota_auditoria: 'Auditoria GM de moderação pode ser retida de forma '
           + 'pseudonimizada após apagamento (integridade/anti-fraude), sem nome nem e-mail.',
       },
@@ -7066,6 +7087,930 @@ function createApp(config) {
     throw notFound('Rota GM');
   }
 
+  // ---------- 0.35.0 Pagamentos desenhados (sandbox/mock) ----------
+  // Dinheiro real DESLIGADO: payments_enabled=false constante.
+  // Sandbox mock só fora de produção (config.payments); cliente,
+  // GM ou env em produção nunca ligam checkout real. Crédito de
+  // Prismas/VIP/Fundador só após webhook mock assinado confirmado,
+  // ligado ao ledger (sys:payment_clearing) e idempotente.
+  function paymentsSandboxAvailable() {
+    return Boolean(config.payments
+      && config.payments.sandboxMockEnabled && !config.isProduction);
+  }
+
+  function requirePaymentsSandbox() {
+    if (!paymentsSandboxAvailable()) {
+      throw new ApiError(501, 'payments_disabled',
+        'Pagamentos desativados: loja em breve, sem checkout '
+        + 'real/Pix. Sandbox mock só corre localmente fora de '
+        + 'produção; nenhum pagamento foi processado.',
+        { payments_enabled: false, payments_disabled: true,
+          mode: payments.PAYMENTS_MODE });
+    }
+  }
+
+  function paymentOrderView(row) {
+    if (!row) return null;
+    const product = payments.getCatalogProduct(row.product_id);
+    return {
+      id: row.id, user_id: row.user_id,
+      username: row.username || undefined,
+      character_id: row.character_id,
+      product_id: row.product_id,
+      product_name: product ? product.name : row.product_id,
+      kind: row.kind, method: row.method,
+      amount_cents: Number(row.amount_cents),
+      amount_brl: entitlements.formatPriceBrl(Number(row.amount_cents)),
+      currency: row.currency, prismas: Number(row.prismas) || 0,
+      duration_days: row.duration_days,
+      status: row.status, provider: row.provider,
+      provider_ref: row.provider_ref,
+      checkout_expires_at: row.checkout_expires_at,
+      paid_at: row.paid_at, credited_at: row.credited_at,
+      credited: Boolean(row.credited_at),
+      ledger_transaction_id: row.ledger_transaction_id,
+      entitlement_grant_id: row.entitlement_grant_id,
+      metadata: parseJsonSafe(row.metadata_json, {}),
+      mode: 'sandbox_mock', payments_enabled: false,
+      created_at: row.created_at, updated_at: row.updated_at,
+    };
+  }
+
+  async function expirePaymentOrderIfDue(order) {
+    if (!order || order.status !== 'pending'
+      || !order.checkout_expires_at
+      || order.checkout_expires_at > nowIso()) return order;
+    await db.run(`UPDATE payment_orders SET status = 'expired',
+        updated_at = ? WHERE id = ? AND status = 'pending'`,
+    [nowIso(), order.id]);
+    return db.get('SELECT * FROM payment_orders WHERE id = ?', [order.id]);
+  }
+
+  /**
+   * Crédito pós-webhook (dentro da transação do webhook). Prisma
+   * entra pelo ledger (clearing -> personagem); VIP renova
+   * acumulativamente; Fundador ganha serial único. Idempotente
+   * por ordem: repetir nunca duplica saldo/dias/serial.
+   */
+  async function creditPaidPaymentOrder(order, ip) {
+    if (order.credited_at) return { duplicate: true, credited: true };
+    const nowText = nowIso();
+    let ledgerTxId = order.ledger_transaction_id || null;
+    let grantId = order.entitlement_grant_id || null;
+    if (order.kind === 'prisma_pack') {
+      const applied = await applyWalletDelta(order.character_id,
+        'prismas', Number(order.prismas), 'payment_mock_credit',
+        `payment-order:${order.id}`);
+      const tx = await db.get(`SELECT id FROM ledger_transactions
+        WHERE idempotency_key = ?`, [`wallet:${applied.entry.id}`]);
+      ledgerTxId = tx ? tx.id : null;
+    } else {
+      const product = payments.getCatalogProduct(order.product_id);
+      const existingGrant = await db.get(
+        'SELECT * FROM entitlement_grants WHERE idempotency_key = ?',
+        [`payment-order:${order.id}`]);
+      if (existingGrant) {
+        grantId = existingGrant.id;
+      } else if (order.kind === 'vip') {
+        const current = await db.get(
+          'SELECT * FROM vip_entitlements WHERE user_id = ?',
+          [order.user_id]);
+        const nowMs = Date.now();
+        const stillActive = current && current.status === 'active'
+          && Date.parse(current.expires_at) > nowMs;
+        const baseMs = stillActive
+          ? Date.parse(current.expires_at) : nowMs;
+        const expiresAt = new Date(baseMs
+          + product.duration_days * 86400 * 1000).toISOString();
+        const metadata = JSON.stringify({ sandbox_mock: true,
+          payments_enabled: false, payment_order_id: order.id });
+        if (current) {
+          await db.run(`UPDATE vip_entitlements SET character_id = ?,
+              product_id = ?, status = 'active', starts_at = ?,
+              expires_at = ?, source = 'future_provider',
+              external_ref = ?, idempotency_key = ?,
+              metadata_json = ?, updated_at = ? WHERE id = ?`,
+          [order.character_id, order.product_id,
+            stillActive ? current.starts_at : nowText, expiresAt,
+            order.provider_ref, `payment-order:${order.id}`,
+            metadata, nowText, current.id]);
+        } else {
+          await db.run(`INSERT INTO vip_entitlements
+            (id, user_id, character_id, product_id, status, starts_at,
+             expires_at, source, external_ref, idempotency_key,
+             metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'active', ?, ?, 'future_provider',
+                    ?, ?, ?, ?, ?)`,
+          [security.newId(), order.user_id, order.character_id,
+            order.product_id, nowText, expiresAt, order.provider_ref,
+            `payment-order:${order.id}`, metadata, nowText, nowText]);
+        }
+        grantId = security.newId();
+        await db.run(`INSERT INTO entitlement_grants
+          (id, user_id, character_id, product_id, source, external_ref,
+           idempotency_key, duration_days, resulting_expires_at,
+           founder_serial, metadata_json, created_at)
+          VALUES (?, ?, ?, ?, 'future_provider', ?, ?, ?, ?, NULL, ?, ?)`,
+        [grantId, order.user_id, order.character_id, order.product_id,
+          order.provider_ref, `payment-order:${order.id}`,
+          product.duration_days, expiresAt, metadata, nowText]);
+      } else { // founder_pack
+        const current = await db.get(
+          'SELECT * FROM founder_entitlements WHERE user_id = ?',
+          [order.user_id]);
+        if (current && current.status === 'active') {
+          // Pago mas já Fundador: sem serial duplicado; fica alerta
+          // GM (paid_not_credited) para reembolso manual mock.
+          const metadata = { ...parseJsonSafe(order.metadata_json, {}),
+            credit_blocked: 'founder_already_granted' };
+          await db.run(`UPDATE payment_orders SET metadata_json = ?,
+              updated_at = ? WHERE id = ?`,
+          [JSON.stringify(metadata), nowText, order.id]);
+          await flagSuspicious(order.user_id, order.character_id,
+            'payment_paid_not_credited',
+            { order_id: order.id, reason: 'founder_already_granted' });
+          return { duplicate: false, credited: false,
+            blocked: 'founder_already_granted' };
+        }
+        const maxRow = await db.get(
+          'SELECT COALESCE(MAX(serial), 0) AS max_serial FROM founder_entitlements');
+        const serial = Number(maxRow.max_serial) + 1;
+        const metadata = JSON.stringify({ sandbox_mock: true,
+          payments_enabled: false, payment_order_id: order.id });
+        if (current) {
+          await db.run(`UPDATE founder_entitlements SET
+              character_id = ?, serial = ?, status = 'active',
+              starts_at = ?, source = 'future_provider',
+              external_ref = ?, idempotency_key = ?,
+              metadata_json = ?, updated_at = ? WHERE id = ?`,
+          [order.character_id, serial, nowText, order.provider_ref,
+            `payment-order:${order.id}`, metadata, nowText, current.id]);
+        } else {
+          await db.run(`INSERT INTO founder_entitlements
+            (id, user_id, character_id, product_id, serial, status,
+             starts_at, expires_at, source, external_ref,
+             idempotency_key, metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, 'founder_pack', ?, 'active', ?, NULL,
+                    'future_provider', ?, ?, ?, ?, ?)`,
+          [security.newId(), order.user_id, order.character_id, serial,
+            nowText, order.provider_ref, `payment-order:${order.id}`,
+            metadata, nowText, nowText]);
+        }
+        grantId = security.newId();
+        await db.run(`INSERT INTO entitlement_grants
+          (id, user_id, character_id, product_id, source, external_ref,
+           idempotency_key, duration_days, resulting_expires_at,
+           founder_serial, metadata_json, created_at)
+          VALUES (?, ?, ?, 'founder_pack', 'future_provider', ?, ?,
+                  NULL, NULL, ?, ?, ?)`,
+        [grantId, order.user_id, order.character_id, order.provider_ref,
+          `payment-order:${order.id}`, serial, metadata, nowText]);
+      }
+    }
+    await db.run(`UPDATE payment_orders SET credited_at = ?,
+        ledger_transaction_id = ?, entitlement_grant_id = ?,
+        updated_at = ? WHERE id = ?`,
+    [nowText, ledgerTxId, grantId, nowText, order.id]);
+    await notify(order.user_id, order.character_id, 'payment_mock_credited',
+      `Ordem sandbox/mock paga e creditada: ${order.product_id} `
+      + `(${entitlements.formatPriceBrl(Number(order.amount_cents))} `
+      + 'de referência; nenhum dinheiro real).',
+      { payment_order_id: order.id, mode: 'sandbox_mock' });
+    await audit('system', null, 'payment.order_credited',
+      'payment_order', order.id,
+      { user_id: order.user_id, product_id: order.product_id,
+        amount_cents: Number(order.amount_cents),
+        mode: 'sandbox_mock', payments_enabled: false }, ip);
+    return { duplicate: false, credited: true };
+  }
+
+  /**
+   * Reversão mock (reembolso/chargeback) dentro de transação:
+   * reverte Prismas no ledger até ao saldo (falta registada, sem
+   * saldo negativo), suspende VIP/Fundador comprado, notifica,
+   * sinaliza e audita (GM quando iniciado pelo painel).
+   */
+  async function reversePaidPaymentOrder(order, kind, source, reason,
+    actor, ip) {
+    if (order.status !== 'paid') {
+      throw new ApiError(409, 'order_not_paid',
+        `Ordem está ${order.status}; só ordem paga pode ser `
+        + 'reembolsada/chargeback.');
+    }
+    const idempotencyKey = `payment-reversal:${order.id}:${kind}`;
+    const existing = await db.get(
+      'SELECT * FROM payment_reversals WHERE idempotency_key = ?',
+      [idempotencyKey]);
+    if (existing) return { reversal: existing, duplicate: true };
+    let prismasReversed = 0;
+    let prismasShortfall = 0;
+    let ledgerTxId = null;
+    let benefitsSuspended = 0;
+    if (order.kind === 'prisma_pack' && Number(order.prismas) > 0) {
+      const balance = await walletBalance(order.character_id, 'prismas');
+      prismasReversed = Math.min(balance, Number(order.prismas));
+      prismasShortfall = Number(order.prismas) - prismasReversed;
+      if (prismasReversed > 0) {
+        const applied = await applyWalletDelta(order.character_id,
+          'prismas', -prismasReversed,
+          kind === 'refund'
+            ? 'payment_mock_refund' : 'payment_mock_chargeback',
+          idempotencyKey);
+        const tx = await db.get(`SELECT id FROM ledger_transactions
+          WHERE idempotency_key = ?`, [`wallet:${applied.entry.id}`]);
+        ledgerTxId = tx ? tx.id : null;
+      }
+      if (prismasShortfall > 0) benefitsSuspended = 1;
+    } else if (order.kind === 'vip') {
+      const current = await db.get(
+        'SELECT * FROM vip_entitlements WHERE user_id = ?',
+        [order.user_id]);
+      if (current && current.status === 'active') {
+        const product = payments.getCatalogProduct(order.product_id);
+        const reduced = new Date(Date.parse(current.expires_at)
+          - product.duration_days * 86400 * 1000).toISOString();
+        const stillFuture = reduced > nowIso();
+        await db.run(`UPDATE vip_entitlements SET expires_at = ?,
+            status = ?, updated_at = ? WHERE id = ?`,
+        [reduced, stillFuture ? 'active' : 'revoked', nowIso(),
+          current.id]);
+        benefitsSuspended = 1;
+      }
+    } else if (order.kind === 'founder') {
+      const current = await db.get(
+        'SELECT * FROM founder_entitlements WHERE user_id = ?',
+        [order.user_id]);
+      if (current && current.status === 'active') {
+        await db.run(`UPDATE founder_entitlements SET
+            status = 'revoked', updated_at = ? WHERE id = ?`,
+        [nowIso(), current.id]);
+        benefitsSuspended = 1;
+      }
+    }
+    const reversal = {
+      id: security.newId(), order_id: order.id,
+      user_id: order.user_id, character_id: order.character_id,
+      kind, amount_cents: Number(order.amount_cents),
+      prismas_reversed: prismasReversed,
+      prismas_shortfall: prismasShortfall,
+      benefits_suspended: benefitsSuspended,
+      source, reason: String(reason || '').slice(0, 500),
+      decided_by: actor ? actor.name : 'webhook_mock',
+      ledger_transaction_id: ledgerTxId,
+      idempotency_key: idempotencyKey, created_at: nowIso(),
+    };
+    await db.run(`INSERT INTO payment_reversals
+      (id, order_id, user_id, character_id, kind, amount_cents,
+       prismas_reversed, prismas_shortfall, benefits_suspended,
+       source, reason, decided_by, ledger_transaction_id,
+       idempotency_key, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [reversal.id, reversal.order_id, reversal.user_id,
+      reversal.character_id, reversal.kind, reversal.amount_cents,
+      reversal.prismas_reversed, reversal.prismas_shortfall,
+      reversal.benefits_suspended, reversal.source, reversal.reason,
+      reversal.decided_by, reversal.ledger_transaction_id,
+      reversal.idempotency_key, reversal.created_at]);
+    await db.run(`UPDATE payment_orders SET status = ?,
+        updated_at = ? WHERE id = ? AND status = 'paid'`,
+    [kind === 'refund' ? 'refunded' : 'chargeback', nowIso(), order.id]);
+    if (kind === 'chargeback' || prismasShortfall > 0) {
+      await flagSuspicious(order.user_id, order.character_id,
+        kind === 'chargeback'
+          ? 'payment_chargeback_mock' : 'payment_refund_shortfall',
+        { order_id: order.id, prismas_shortfall: prismasShortfall });
+    }
+    await notify(order.user_id, order.character_id,
+      kind === 'refund' ? 'payment_refunded' : 'payment_chargeback',
+      kind === 'refund'
+        ? 'Reembolso sandbox/mock registado; benefício revertido '
+          + 'no ledger (nenhum dinheiro real).'
+        : 'Chargeback sandbox/mock registado; benefício suspenso '
+          + 'até regularização (nenhum dinheiro real).',
+      { payment_order_id: order.id, mode: 'sandbox_mock',
+        prismas_shortfall: prismasShortfall });
+    if (actor) {
+      await gmAudit(actor, `gm.payment_${kind}_mock`, 'payment_order',
+        order.id, { reason: reversal.reason,
+          before: { status: 'paid' },
+          after: { status: kind === 'refund' ? 'refunded' : 'chargeback',
+            prismas_reversed: prismasReversed,
+            prismas_shortfall: prismasShortfall,
+            benefits_suspended: Boolean(benefitsSuspended) },
+          details: { mode: 'sandbox_mock', payments_enabled: false,
+            reversal_id: reversal.id } }, ip);
+    } else {
+      await audit('system', null, `payment.${kind}_mock`,
+        'payment_order', order.id,
+        { user_id: order.user_id, prismas_reversed: prismasReversed,
+          prismas_shortfall: prismasShortfall,
+          benefits_suspended: Boolean(benefitsSuspended),
+          mode: 'sandbox_mock', payments_enabled: false }, ip);
+    }
+    return { reversal, duplicate: false };
+  }
+
+  async function handlePaymentsCatalog() {
+    return { status: 200, body: payments.publicCatalog({
+      sandboxMockAvailable: paymentsSandboxAvailable() }) };
+  }
+
+  async function handlePaymentsTerms() {
+    return { status: 200, body: {
+      payments_enabled: false, payments_disabled: true,
+      mode: payments.PAYMENTS_MODE,
+      versions: {
+        purchase_terms: payments.TERMS_VERSION,
+        refund_policy: payments.REFUND_POLICY_VERSION,
+        privacy: payments.PRIVACY_VERSION,
+      },
+      texts_pt: payments.TERMS_TEXT_PT,
+      limits: { ...payments.PURCHASE_LIMITS },
+      activation_checklist: payments.ACTIVATION_CHECKLIST,
+      providers_design: payments.PROVIDER_DESIGNS,
+      note: 'Textos de desenho para revisão legal na ativação; '
+        + 'pagamentos continuam desativados.',
+    } };
+  }
+
+  async function handleCreateSandboxOrder(req, body, ip) {
+    requirePaymentsSandbox(); // flag desligada recusa antes de tudo
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const product = payments.getCatalogProduct(body.product_id);
+    if (!product) {
+      throw badRequest('invalid_product_id',
+        'product_id fora do catálogo BRL desenhado.');
+    }
+    const method = body.method === undefined ? 'pix_mock' : body.method;
+    if (!['pix_mock', 'card_mock'].includes(method)) {
+      throw badRequest('invalid_method',
+        "method deve ser 'pix_mock' ou 'card_mock' (sandbox).");
+    }
+    const character = await ownedCharacter(user.id,
+      String(body.character_id || ''));
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    if (!idempotencyKey) {
+      throw badRequest('invalid_idempotency_key',
+        'idempotency_key é obrigatória (8–128 caracteres).');
+    }
+    const consent = isPlainObject(body.consent) ? body.consent : {};
+    if (consent.age_18_or_guardian !== true
+      || consent.terms_version !== payments.TERMS_VERSION
+      || consent.refund_policy_version !== payments.REFUND_POLICY_VERSION
+      || consent.privacy_version !== payments.PRIVACY_VERSION) {
+      throw new ApiError(422, 'consent_required',
+        'Consentimento obrigatório: 18+ ou responsável legal + '
+        + 'termos de compra/reembolso/privacidade nas versões '
+        + 'atuais. Sem documentos reais neste desenho.',
+        { terms_version: payments.TERMS_VERSION,
+          refund_policy_version: payments.REFUND_POLICY_VERSION,
+          privacy_version: payments.PRIVACY_VERSION,
+          min_age_years: payments.PURCHASE_LIMITS.min_age_years });
+    }
+    const existing = await db.get(
+      'SELECT * FROM payment_orders WHERE idempotency_key = ?',
+      [idempotencyKey]);
+    if (existing) {
+      if (existing.user_id !== user.id
+        || existing.product_id !== product.id
+        || existing.character_id !== character.id) {
+        throw new ApiError(409, 'idempotency_conflict',
+          'idempotency_key já usado para outra ordem.');
+      }
+      const fresh = await expirePaymentOrderIfDue(existing);
+      return { status: 200, body: { duplicate: true,
+        order: paymentOrderView(fresh), payments_enabled: false } };
+    }
+    if (product.kind === 'founder') {
+      const founder = await db.get(
+        `SELECT id FROM founder_entitlements
+         WHERE user_id = ? AND status = 'active'`, [user.id]);
+      if (founder) {
+        throw new ApiError(409, 'founder_already_granted',
+          'Conta já tem o Pacote Fundador (um por conta).');
+      }
+    }
+    const pending = await db.get(`SELECT COUNT(*) AS n
+      FROM payment_orders WHERE user_id = ?
+        AND status IN ('created', 'pending')`, [user.id]);
+    if (Number(pending.n) >= payments.PURCHASE_LIMITS.max_pending_orders) {
+      throw new ApiError(422, 'too_many_pending_orders',
+        'Demasiadas ordens pendentes; conclui ou cancela uma.');
+    }
+    // Tetos anti-fraude móveis 24h/30d (ordens vivas/pagas).
+    for (const [windowMs, cap, label] of [
+      [24 * 3600 * 1000, payments.PURCHASE_LIMITS.daily_cap_cents, 'diário'],
+      [30 * 24 * 3600 * 1000,
+        payments.PURCHASE_LIMITS.monthly_cap_cents, 'mensal'],
+    ]) {
+      const since = new Date(Date.now() - windowMs).toISOString();
+      const sum = await db.get(`SELECT COALESCE(SUM(amount_cents), 0)
+          AS total FROM payment_orders WHERE user_id = ?
+          AND created_at >= ?
+          AND status IN ('created','pending','paid','refunded','chargeback')`,
+      [user.id, since]);
+      if (Number(sum.total) + product.price_cents > cap) {
+        throw new ApiError(422, 'purchase_limit_exceeded',
+          `Teto ${label} de compra atingido `
+          + `(${entitlements.formatPriceBrl(cap)}).`,
+          { cap_cents: cap, window: label });
+      }
+    }
+    const order = {
+      id: security.newId(), user_id: user.id,
+      character_id: character.id, product_id: product.id,
+      kind: product.kind, method,
+      amount_cents: product.price_cents, currency: 'BRL',
+      prismas: product.prismas || 0,
+      duration_days: product.duration_days || null,
+      status: 'created', provider: 'mock', provider_ref: null,
+      idempotency_key: idempotencyKey,
+      created_at: nowIso(), updated_at: nowIso(),
+    };
+    await db.transaction(async () => {
+      await db.run(`INSERT INTO payment_orders
+        (id, user_id, character_id, product_id, kind, method,
+         amount_cents, currency, prismas, duration_days, status,
+         provider, provider_ref, idempotency_key, metadata_json,
+         created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'BRL', ?, ?, 'created', 'mock',
+                NULL, ?, ?, ?, ?)`,
+      [order.id, order.user_id, order.character_id, order.product_id,
+        order.kind, order.method, order.amount_cents, order.prismas,
+        order.duration_days, order.idempotency_key,
+        JSON.stringify({ sandbox_mock: true, payments_enabled: false }),
+        order.created_at, order.updated_at]);
+      await db.run(`INSERT INTO payment_consents
+        (id, user_id, order_id, age_18_or_guardian, terms_version,
+         refund_policy_version, privacy_version, accepted_at)
+        VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+      [security.newId(), user.id, order.id, payments.TERMS_VERSION,
+        payments.REFUND_POLICY_VERSION, payments.PRIVACY_VERSION,
+        nowIso()]);
+      await audit('user', user.id, 'payment.order_created_sandbox',
+        'payment_order', order.id,
+        { product_id: product.id, amount_cents: product.price_cents,
+          mode: 'sandbox_mock', payments_enabled: false }, ip);
+    });
+    return { status: 201, body: { duplicate: false,
+      order: paymentOrderView(order), payments_enabled: false,
+      note: 'Ordem sandbox/mock criada (estado created). Abre o '
+        + 'checkout mock para ficar pending; crédito só após '
+        + 'webhook assinado local.' } };
+  }
+
+  async function ownPaymentOrder(userId, orderId) {
+    const row = await db.get(
+      'SELECT * FROM payment_orders WHERE id = ? AND user_id = ?',
+      [orderId, userId]);
+    if (!row) throw notFound('Ordem');
+    return expirePaymentOrderIfDue(row);
+  }
+
+  async function handleSandboxCheckout(req, orderId, ip) {
+    requirePaymentsSandbox();
+    const { user } = await authenticate(req);
+    const order = await ownPaymentOrder(user.id, orderId);
+    const provider = new payments.MockProvider({
+      webhookSecret: config.payments.webhookSecret });
+    if (order.status === 'pending' && order.provider_ref) {
+      return { status: 200, body: { duplicate: true,
+        order: paymentOrderView(order),
+        checkout: { provider: 'mock',
+          provider_ref: order.provider_ref, checkout_url: null,
+          method: order.method,
+          expires_at: order.checkout_expires_at,
+          instructions: 'SANDBOX MOCK LOCAL: nada para pagar.' },
+        payments_enabled: false } };
+    }
+    if (!payments.canTransition(order.status, 'pending')) {
+      throw new ApiError(409, 'order_not_checkoutable',
+        `Ordem está ${order.status}; checkout mock indisponível.`);
+    }
+    const checkout = provider.createCheckout(order);
+    await db.transaction(async () => {
+      await db.run(`UPDATE payment_orders SET status = 'pending',
+          provider_ref = ?, checkout_expires_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'created'`,
+      [checkout.provider_ref, checkout.expires_at, nowIso(), order.id]);
+      await audit('user', user.id, 'payment.checkout_sandbox',
+        'payment_order', order.id,
+        { method: order.method, expires_at: checkout.expires_at,
+          mode: 'sandbox_mock', payments_enabled: false }, ip);
+    });
+    const fresh = await db.get(
+      'SELECT * FROM payment_orders WHERE id = ?', [order.id]);
+    return { status: 200, body: { duplicate: false,
+      order: paymentOrderView(fresh), checkout,
+      payments_enabled: false } };
+  }
+
+  async function handleSandboxOrderCancel(req, orderId, ip) {
+    requirePaymentsSandbox();
+    const { user } = await authenticate(req);
+    const order = await ownPaymentOrder(user.id, orderId);
+    if (!payments.canTransition(order.status, 'cancelled')) {
+      throw new ApiError(409, 'order_not_cancellable',
+        `Ordem está ${order.status}; não pode ser cancelada.`);
+    }
+    await db.run(`UPDATE payment_orders SET status = 'cancelled',
+        updated_at = ? WHERE id = ?`, [nowIso(), order.id]);
+    await audit('user', user.id, 'payment.order_cancelled_sandbox',
+      'payment_order', order.id, { mode: 'sandbox_mock' }, ip);
+    const fresh = await db.get(
+      'SELECT * FROM payment_orders WHERE id = ?', [order.id]);
+    return { status: 200, body: { order: paymentOrderView(fresh),
+      payments_enabled: false } };
+  }
+
+  async function handleMySandboxOrders(req) {
+    requirePaymentsSandbox();
+    const { user } = await authenticate(req);
+    const rows = await db.all(`SELECT * FROM payment_orders
+      WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`, [user.id]);
+    const orders = [];
+    for (const row of rows) {
+      orders.push(paymentOrderView(await expirePaymentOrderIfDue(row)));
+    }
+    return { status: 200, body: { orders, payments_enabled: false,
+      mode: 'sandbox_mock' } };
+  }
+
+  /**
+   * Webhook mock assinado: HMAC + timestamp anti-replay +
+   * idempotência por event_id. Respostas: 200 processado/duplicado/
+   * ignorado (provedor para de repetir), 401 assinatura, 404 ordem
+   * desconhecida (repetir depois), 422 valor/moeda divergente.
+   */
+  async function handleSandboxWebhook(req, body, ip) {
+    requirePaymentsSandbox();
+    const secret = config.payments && config.payments.webhookSecret;
+    if (!secret) {
+      throw new ApiError(503, 'sandbox_webhook_not_configured',
+        'Segredo de webhook sandbox não configurado no servidor.');
+    }
+    const rawBody = req.rawBody || JSON.stringify(body || {});
+    const verification = payments.verifyWebhookSignature(rawBody,
+      req.headers['x-typemon-signature'], secret,
+      Math.floor(Date.now() / 1000));
+    if (!verification.ok) {
+      throw new ApiError(401, verification.code,
+        'Assinatura de webhook inválida ou expirada (anti-replay).');
+    }
+    requireObject(body);
+    const eventId = typeof body.event_id === 'string'
+      ? body.event_id.trim() : '';
+    if (eventId.length < 8 || eventId.length > 128) {
+      throw badRequest('invalid_event_id',
+        'event_id deve ter 8–128 caracteres.');
+    }
+    const targetStatus = payments.WEBHOOK_EVENTS[body.type];
+    if (!targetStatus) {
+      throw badRequest('invalid_event_type',
+        'type de evento de pagamento desconhecido.');
+    }
+    if (typeof body.provider_ref !== 'string' || !body.provider_ref) {
+      throw badRequest('invalid_provider_ref', 'provider_ref em falta.');
+    }
+    const hash = payments.payloadHash(rawBody);
+    const result = await db.transaction(async () => {
+      const existingEvent = await db.get(`SELECT * FROM payment_events
+        WHERE provider = 'mock' AND event_id = ?`, [eventId]);
+      if (existingEvent) {
+        if (existingEvent.payload_hash !== hash) {
+          throw new ApiError(409, 'event_id_conflict',
+            'event_id já usado com outro payload.');
+        }
+        const order = existingEvent.order_id
+          ? await db.get('SELECT * FROM payment_orders WHERE id = ?',
+            [existingEvent.order_id]) : null;
+        return { duplicate: true, ignored: false,
+          order_status: order ? order.status : null,
+          credited: Boolean(order && order.credited_at) };
+      }
+      const order = await db.get(
+        'SELECT * FROM payment_orders WHERE provider_ref = ?',
+        [body.provider_ref]);
+      if (!order) throw notFound('Ordem do webhook');
+      if (Number(body.amount_cents) !== Number(order.amount_cents)
+        || body.currency !== 'BRL') {
+        throw new ApiError(422, 'amount_mismatch',
+          'Valor/moeda do webhook não batem com a ordem; '
+          + 'nada foi creditado.');
+      }
+      const insertEvent = async (resultKind) => {
+        await db.run(`INSERT INTO payment_events
+          (id, provider, event_id, event_type, order_id, provider_ref,
+           payload_hash, signature_verified, result, created_at)
+          VALUES (?, 'mock', ?, ?, ?, ?, ?, 1, ?, ?)`,
+        [security.newId(), eventId, body.type, order.id,
+          body.provider_ref, hash, resultKind, nowIso()]);
+      };
+      // Pix/checkout expirado: paid tardio não credita.
+      if (targetStatus === 'paid' && order.status === 'pending'
+        && order.checkout_expires_at
+        && order.checkout_expires_at <= nowIso()) {
+        await db.run(`UPDATE payment_orders SET status = 'expired',
+            updated_at = ? WHERE id = ?`, [nowIso(), order.id]);
+        await insertEvent('ignored');
+        await flagSuspicious(order.user_id, order.character_id,
+          'payment_paid_after_expiry', { order_id: order.id });
+        return { duplicate: false, ignored: true,
+          order_status: 'expired', credited: false,
+          reason: 'paid_after_expiry' };
+      }
+      if (order.status === targetStatus) {
+        await insertEvent('duplicate');
+        return { duplicate: true, ignored: false,
+          order_status: order.status,
+          credited: Boolean(order.credited_at) };
+      }
+      if (!payments.canTransition(order.status, targetStatus)) {
+        await insertEvent('ignored');
+        return { duplicate: false, ignored: true,
+          order_status: order.status,
+          credited: Boolean(order.credited_at),
+          reason: `invalid_transition_${order.status}_to_${targetStatus}` };
+      }
+      let credited = false;
+      if (targetStatus === 'paid') {
+        await db.run(`UPDATE payment_orders SET status = 'paid',
+            paid_at = ?, updated_at = ? WHERE id = ?`,
+        [nowIso(), nowIso(), order.id]);
+        const fresh = await db.get(
+          'SELECT * FROM payment_orders WHERE id = ?', [order.id]);
+        const credit = await creditPaidPaymentOrder(fresh, ip);
+        credited = credit.credited;
+      } else if (targetStatus === 'refunded'
+        || targetStatus === 'chargeback') {
+        await reversePaidPaymentOrder(order,
+          targetStatus === 'refunded' ? 'refund' : 'chargeback',
+          'webhook_mock', `webhook ${body.type}`, null, ip);
+      } else {
+        await db.run(`UPDATE payment_orders SET status = ?,
+            updated_at = ? WHERE id = ?`,
+        [targetStatus, nowIso(), order.id]);
+      }
+      await insertEvent('processed');
+      const fresh = await db.get(
+        'SELECT * FROM payment_orders WHERE id = ?', [order.id]);
+      return { duplicate: false, ignored: false,
+        order_status: fresh.status,
+        credited: Boolean(fresh.credited_at) || credited };
+    });
+    return { status: 200, body: { received: true, ...result,
+      payments_enabled: false, mode: 'sandbox_mock' } };
+  }
+
+  async function paymentAlerts() {
+    const alerts = [];
+    if (!paymentsSandboxAvailable()) {
+      alerts.push({ type: 'payments_disabled',
+        message: 'Pagamentos reais desligados (payments_disabled); '
+          + 'sandbox mock só local fora de produção.' });
+    }
+    const paidNotCredited = await db.all(`SELECT id, product_id
+      FROM payment_orders WHERE status = 'paid'
+        AND credited_at IS NULL LIMIT 20`);
+    for (const row of paidNotCredited) {
+      alerts.push({ type: 'paid_not_credited', order_id: row.id,
+        message: `Ordem paga sem crédito (${row.product_id}): `
+          + 'rever/reembolsar mock.' });
+    }
+    const pendingDue = await db.all(`SELECT id FROM payment_orders
+      WHERE status = 'pending' AND checkout_expires_at <= ? LIMIT 20`,
+    [nowIso()]);
+    for (const row of pendingDue) {
+      alerts.push({ type: 'pending_past_expiry', order_id: row.id,
+        message: 'Ordem pendente passou da expiração Pix/checkout.' });
+    }
+    const chargebacks = await db.all(`SELECT id FROM payment_orders
+      WHERE status = 'chargeback' ORDER BY updated_at DESC LIMIT 20`);
+    for (const row of chargebacks) {
+      alerts.push({ type: 'chargeback', order_id: row.id,
+        message: 'Chargeback mock registado; benefícios suspensos.' });
+    }
+    const shortfalls = await db.all(`SELECT order_id, prismas_shortfall
+      FROM payment_reversals WHERE prismas_shortfall > 0
+      ORDER BY created_at DESC LIMIT 20`);
+    for (const row of shortfalls) {
+      alerts.push({ type: 'reversal_shortfall', order_id: row.order_id,
+        message: `Reversão com falta de ${row.prismas_shortfall} `
+          + 'Prismas (saldo insuficiente já gasto).' });
+    }
+    const ignored = await db.all(`SELECT event_id, event_type, order_id
+      FROM payment_events WHERE result = 'ignored'
+      ORDER BY created_at DESC LIMIT 20`);
+    for (const row of ignored) {
+      alerts.push({ type: 'webhook_ignored', order_id: row.order_id,
+        message: `Webhook ignorado ${row.event_type} (${row.event_id}).` });
+    }
+    return alerts;
+  }
+
+  async function handleGmPayments(req, url, ip) {
+    await requireAdmin(req, 'payments.read', ip);
+    const status = url.searchParams.get('status');
+    const rows = status && status !== 'all'
+      ? await db.all(`SELECT o.*, u.username FROM payment_orders o
+          JOIN users u ON u.id = o.user_id WHERE o.status = ?
+          ORDER BY o.created_at DESC LIMIT 100`, [status])
+      : await db.all(`SELECT o.*, u.username FROM payment_orders o
+          JOIN users u ON u.id = o.user_id
+          ORDER BY o.created_at DESC LIMIT 100`);
+    const orders = [];
+    for (const row of rows) {
+      const fresh = await expirePaymentOrderIfDue(row);
+      orders.push(paymentOrderView({ ...fresh, username: row.username }));
+    }
+    const counts = {};
+    for (const state of payments.ORDER_STATES) {
+      counts[state] = { count: 0, amount_cents: 0 };
+    }
+    const all = await db.all(`SELECT status, COUNT(*) AS n,
+        COALESCE(SUM(amount_cents), 0) AS total
+      FROM payment_orders GROUP BY status`);
+    for (const row of all) {
+      if (counts[row.status]) {
+        counts[row.status] = { count: Number(row.n),
+          amount_cents: Number(row.total) };
+      }
+    }
+    const reversals = await db.all(`SELECT * FROM payment_reversals
+      ORDER BY created_at DESC LIMIT 50`);
+    const closes = await db.all(`SELECT * FROM payment_daily_closes
+      ORDER BY day_key DESC LIMIT 14`);
+    return { status: 200, body: {
+      payments_enabled: false, payments_disabled: true,
+      mode: payments.PAYMENTS_MODE,
+      sandbox_mock_available: paymentsSandboxAvailable(),
+      catalog: payments.publicCatalog({
+        sandboxMockAvailable: paymentsSandboxAvailable() }),
+      providers_design: payments.PROVIDER_DESIGNS,
+      activation_checklist: payments.ACTIVATION_CHECKLIST,
+      terms: { versions: {
+        purchase_terms: payments.TERMS_VERSION,
+        refund_policy: payments.REFUND_POLICY_VERSION,
+        privacy: payments.PRIVACY_VERSION },
+        texts_pt: payments.TERMS_TEXT_PT },
+      counts, orders,
+      reversals: reversals.map((r) => ({ ...r,
+        amount_brl: entitlements.formatPriceBrl(Number(r.amount_cents)),
+        benefits_suspended: Boolean(r.benefits_suspended) })),
+      daily_closes: closes.map((c) => ({ day_key: c.day_key,
+        summary: parseJsonSafe(c.summary_json, {}),
+        closed_by: c.closed_by, updated_at: c.updated_at })),
+      alerts: await paymentAlerts(),
+      note: 'Aba Pagamentos (desenho sandbox/mock): ordens mock, '
+        + 'estados, reconciliação e relatórios BRL. Nenhum botão '
+        + 'cobra dinheiro real.',
+    } };
+  }
+
+  async function handleGmPaymentOrderDetail(req, orderId, ip) {
+    await requireAdmin(req, 'payments.read', ip);
+    const row = await db.get(`SELECT o.*, u.username
+      FROM payment_orders o JOIN users u ON u.id = o.user_id
+      WHERE o.id = ?`, [orderId]);
+    if (!row) throw notFound('Ordem');
+    const fresh = await expirePaymentOrderIfDue(row);
+    const events = await db.all(`SELECT event_id, event_type, result,
+        signature_verified, created_at FROM payment_events
+      WHERE order_id = ? ORDER BY created_at`, [orderId]);
+    const reversals = await db.all(`SELECT * FROM payment_reversals
+      WHERE order_id = ? ORDER BY created_at`, [orderId]);
+    const consents = await db.all(`SELECT age_18_or_guardian,
+        terms_version, refund_policy_version, privacy_version,
+        accepted_at FROM payment_consents WHERE order_id = ?`,
+    [orderId]);
+    return { status: 200, body: {
+      order: paymentOrderView({ ...fresh, username: row.username }),
+      events, reversals, consents, payments_enabled: false } };
+  }
+
+  async function handleGmPaymentReconcile(req, body, ip) {
+    const actor = await requireAdmin(req, 'payments.read', ip);
+    requireObject(body);
+    const providerRows = Array.isArray(body.provider_rows)
+      ? body.provider_rows.slice(0, 500) : null;
+    if (!providerRows) {
+      throw badRequest('invalid_provider_rows',
+        'provider_rows deve ser uma lista (ficheiro mock rotulado).');
+    }
+    const rows = await db.all(`SELECT * FROM payment_orders
+      ORDER BY created_at DESC LIMIT 500`);
+    const orders = rows.map((row) => ({
+      id: row.id, provider_ref: row.provider_ref,
+      amount_cents: Number(row.amount_cents), status: row.status,
+      credited: Boolean(row.credited_at) }));
+    const report = payments.reconcileProvider(providerRows, orders);
+    await gmAudit(actor, 'gm.payment_reconcile_mock', 'payments', 'mock', {
+      reason: 'reconciliação provedor mock ↔ ordens/ledger',
+      after: { ok: report.ok, divergences: report.divergences.length,
+        diff_cents: report.diff_cents },
+      details: { provider_rows: providerRows.length,
+        mode: 'sandbox_mock', payments_enabled: false },
+    }, ip);
+    return { status: 200, body: { reconciliation: report,
+      payments_enabled: false } };
+  }
+
+  async function handleGmPaymentDailyClose(req, body, ip) {
+    const actor = await requireAdmin(req, 'payments.manage', ip);
+    const reason = requireReasonConfirm(body);
+    const dayKey = typeof body.day_key === 'string'
+      && /^\d{4}-\d{2}-\d{2}$/.test(body.day_key)
+      ? body.day_key : ledger.rewardDayKey(new Date());
+    const rows = await db.all(`SELECT * FROM payment_orders
+      WHERE substr(created_at, 1, 10) = ?
+         OR substr(paid_at, 1, 10) = ?
+      ORDER BY created_at LIMIT 5000`, [dayKey, dayKey]);
+    const summary = payments.dailyClose(rows.map((row) => ({
+      status: row.status, amount_cents: Number(row.amount_cents),
+      created_at: row.created_at, paid_at: row.paid_at })), dayKey);
+    await db.transaction(async () => {
+      await db.run(`INSERT INTO payment_daily_closes
+        (day_key, summary_json, closed_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (day_key) DO UPDATE SET
+          summary_json = excluded.summary_json,
+          closed_by = excluded.closed_by,
+          updated_at = excluded.updated_at`,
+      [dayKey, JSON.stringify(summary), actor.name, nowIso(), nowIso()]);
+      await gmAudit(actor, 'gm.payment_daily_close_mock', 'payments',
+        dayKey, { reason,
+          after: { orders: summary.orders,
+            net_cents: summary.net_cents,
+            gross_paid_cents: summary.gross_paid_cents },
+          details: { mode: 'sandbox_mock', payments_enabled: false } },
+      ip);
+    });
+    return { status: 200, body: { daily_close: summary,
+      payments_enabled: false } };
+  }
+
+  async function handleGmPaymentExport(req, url, ip) {
+    const actor = await requireAdmin(req, 'payments.export', ip);
+    const format = (url.searchParams.get('format') || 'json').toLowerCase();
+    if (!['json', 'csv'].includes(format)) {
+      throw badRequest('invalid_format', 'format deve ser json ou csv.');
+    }
+    const rows = await db.all(`SELECT o.*, u.username
+      FROM payment_orders o JOIN users u ON u.id = o.user_id
+      ORDER BY o.created_at LIMIT 5000`);
+    const orders = rows.map((row) => paymentOrderView(row));
+    await gmAudit(actor, 'gm.payment_export_mock', 'payments', 'mock', {
+      reason: `exportação ${format} (${orders.length} ordens mock)`,
+      details: { format, rows: orders.length,
+        mode: 'sandbox_mock', payments_enabled: false },
+    }, ip);
+    if (format === 'csv') {
+      const header = ['id', 'created_at', 'username', 'product_id',
+        'kind', 'method', 'amount_cents', 'amount_brl', 'currency',
+        'status', 'provider', 'provider_ref', 'paid_at',
+        'credited_at', 'mode'];
+      const lines = [header.join(';')];
+      for (const order of orders) {
+        lines.push(header.map((key) => csvEscape(
+          key === 'mode' ? 'sandbox_mock' : order[key])).join(';'));
+      }
+      return { status: 200, body: `${lines.join('\n')}\n`,
+        content_type: 'text/csv; charset=utf-8' };
+    }
+    return { status: 200, body: {
+      format: 'typemon-payments-sandbox-mock-v1',
+      currency_official: 'BRL', payments_enabled: false,
+      note: 'Relatório BRL de ordens sandbox/mock; nenhum dinheiro '
+        + 'real. Exportação auditada no painel GM.',
+      orders,
+    } };
+  }
+
+  async function handleGmPaymentReverse(req, orderId, body, ip) {
+    const actor = await requireAdmin(req, 'payments.manage', ip);
+    requirePaymentsSandbox();
+    const reason = requireReasonConfirm(body);
+    if (!['refund', 'chargeback'].includes(body.kind)) {
+      throw badRequest('invalid_kind',
+        "kind deve ser 'refund' ou 'chargeback'.");
+    }
+    const result = await db.transaction(async () => {
+      const order = await db.get(
+        'SELECT * FROM payment_orders WHERE id = ?', [orderId]);
+      if (!order) throw notFound('Ordem');
+      const reversal = await reversePaidPaymentOrder(order, body.kind,
+        'gm_mock', reason, actor, ip);
+      const fresh = await db.get(
+        'SELECT * FROM payment_orders WHERE id = ?', [orderId]);
+      return { ...reversal, order: fresh };
+    });
+    return { status: 200, body: { duplicate: result.duplicate,
+      reversal: result.reversal,
+      order: paymentOrderView(result.order),
+      payments_enabled: false } };
+  }
+
   async function route(req, url, body, ip) {
     const method = req.method;
     let seg = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -7172,6 +8117,23 @@ function createApp(config) {
             + 'moedas crescentes; dia 30 = Lendário S + 10 Prismas '
             + '(= VIP 7 dias por Prismas). Presença ativa anti-AFK. '
             + 'Fundador só R$ 100 no checkout futuro.' },
+        // 0.35.0 pagamento oficial desenhado em sandbox/mock:
+        // catálogo BRL, ordens/webhook/reconciliação testados
+        // localmente; dinheiro real continua DESLIGADO.
+        payments_design: { payments_enabled: false,
+          payments_disabled: true, mode: payments.PAYMENTS_MODE,
+          sandbox_mock_available: paymentsSandboxAvailable(),
+          currency_official: 'BRL',
+          catalog_products: payments.CATALOG.map((prod) => prod.id),
+          order_states: payments.ORDER_STATES,
+          credit_only_after_signed_webhook: true,
+          no_loot_box: true, no_cash_out: true,
+          min_age_years: payments.PURCHASE_LIMITS.min_age_years,
+          daily_cap_cents: payments.PURCHASE_LIMITS.daily_cap_cents,
+          monthly_cap_cents: payments.PURCHASE_LIMITS.monthly_cap_cents,
+          note: 'Loja R$ em breve/pagamentos desativados. VIP '
+            + '7 dias por 10 Prismas e teste 1 dia continuam; '
+            + 'Fundador só R$ 100 no checkout oficial futuro.' },
         announcements: await activeAnnouncements(),
         // 0.32.0 comunidade online real: clãs/chat/ranked opt-in.
         online_community: { clans: true, clan_chat_moderated: true,
@@ -7199,7 +8161,10 @@ function createApp(config) {
           'anuncios_in_game', 'moderacao_gm',
           'ledger_prisma_dupla_entrada', 'calendario_login_30_dias',
           'presenca_ativa_anti_afk', 'voto_catchboll',
-          'vip_7_por_10_prismas', 'reconciliacao_relatorios_brl'],
+          'vip_7_por_10_prismas', 'reconciliacao_relatorios_brl',
+          'pagamentos_sandbox_mock_desativados',
+          'catalogo_brl_em_breve', 'webhook_mock_assinado_idempotente',
+          'reconciliacao_provedor_ledger_mock'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
@@ -7221,6 +8186,7 @@ function createApp(config) {
         database: db.kind, payments_enabled: false,
         gm_panel: true, support_tickets: true,
         ledger_prisma: true, rewards_presence_login: true,
+        payments_design_sandbox_mock: true,
         maintenance: Boolean(config.maintenanceMode),
         min_client_version: '0.21.0',
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -7486,10 +8452,40 @@ function createApp(config) {
       throw notFound('Rota');
     }
 
-    // pagamentos futuros: webhook/checkout DESATIVADOS (501, sem processar)
+    // 0.35.0 pagamentos desenhados: catálogo/termos públicos honestos;
+    // checkout/webhook REAIS continuam 501; sandbox mock só local
+    // fora de produção (ordens, checkout mock, webhook assinado).
     if (seg[1] === 'payments') {
+      if (seg.length === 3 && seg[2] === 'catalog' && method === 'GET') {
+        return (await handlePaymentsCatalog());
+      }
+      if (seg.length === 3 && seg[2] === 'terms' && method === 'GET') {
+        return (await handlePaymentsTerms());
+      }
       if (seg.length === 3 && (seg[2] === 'webhook' || seg[2] === 'checkout')) {
         return handlePaymentsDisabled();
+      }
+      if (seg.length === 4 && seg[2] === 'sandbox'
+        && seg[3] === 'orders' && method === 'POST') {
+        return (await handleCreateSandboxOrder(req, body, ip));
+      }
+      if (seg.length === 4 && seg[2] === 'sandbox'
+        && seg[3] === 'orders' && method === 'GET') {
+        return (await handleMySandboxOrders(req));
+      }
+      if (seg.length === 6 && seg[2] === 'sandbox'
+        && seg[3] === 'orders' && seg[5] === 'checkout'
+        && method === 'POST') {
+        return (await handleSandboxCheckout(req, seg[4], ip));
+      }
+      if (seg.length === 6 && seg[2] === 'sandbox'
+        && seg[3] === 'orders' && seg[5] === 'cancel'
+        && method === 'POST') {
+        return (await handleSandboxOrderCancel(req, seg[4], ip));
+      }
+      if (seg.length === 4 && seg[2] === 'sandbox'
+        && seg[3] === 'webhook' && method === 'POST') {
+        return (await handleSandboxWebhook(req, body, ip));
       }
       throw notFound('Rota');
     }
@@ -7828,6 +8824,30 @@ function createApp(config) {
         }
         if (seg[3] === 'refunds') {
           return (await handleGmRefunds(req, method, seg, body, url, ip));
+        }
+        if (seg.length === 4 && seg[3] === 'payments' && method === 'GET') {
+          return (await handleGmPayments(req, url, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'payments'
+          && seg[4] === 'reconciliation' && method === 'POST') {
+          return (await handleGmPaymentReconcile(req, body, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'payments'
+          && seg[4] === 'daily-close' && method === 'POST') {
+          return (await handleGmPaymentDailyClose(req, body, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'payments'
+          && seg[4] === 'export' && method === 'GET') {
+          return (await handleGmPaymentExport(req, url, ip));
+        }
+        if (seg.length === 6 && seg[3] === 'payments'
+          && seg[4] === 'orders' && method === 'GET') {
+          return (await handleGmPaymentOrderDetail(req, seg[5], ip));
+        }
+        if (seg.length === 7 && seg[3] === 'payments'
+          && seg[4] === 'orders' && seg[6] === 'reverse'
+          && method === 'POST') {
+          return (await handleGmPaymentReverse(req, seg[5], body, ip));
         }
         throw notFound('Rota GM');
       }

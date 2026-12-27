@@ -870,6 +870,114 @@ CREATE TABLE IF NOT EXISTS refund_cases (
 );
 CREATE INDEX IF NOT EXISTS idx_refund_cases_status ON refund_cases (status, created_at);
 
+-- ===== 0.35.0: pagamento oficial DESENHADO em sandbox/mock =====
+-- Dinheiro real DESLIGADO (payments_disabled): ordens só existem em
+-- sandbox local fora de produção, provider='mock', sem dados de
+-- cartão/Pix, sem segredos. Crédito só após webhook assinado.
+-- Estados: created/pending/paid/expired/cancelled/refunded/chargeback.
+CREATE TABLE IF NOT EXISTS payment_orders (
+  id               TEXT PRIMARY KEY,
+  user_id          TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id     TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  product_id       TEXT NOT NULL
+                   CHECK (product_id IN ('prisma_10','prisma_30','prisma_60',
+                                         'vip_7','vip_30','founder_pack')),
+  kind             TEXT NOT NULL CHECK (kind IN ('prisma_pack','vip','founder')),
+  method           TEXT NOT NULL DEFAULT 'pix_mock'
+                   CHECK (method IN ('pix_mock','card_mock')),
+  amount_cents     INTEGER NOT NULL CHECK (amount_cents > 0),
+  currency         TEXT NOT NULL DEFAULT 'BRL' CHECK (currency = 'BRL'),
+  prismas          INTEGER NOT NULL DEFAULT 0 CHECK (prismas >= 0),
+  duration_days    INTEGER CHECK (duration_days IS NULL OR duration_days > 0),
+  status           TEXT NOT NULL DEFAULT 'created'
+                   CHECK (status IN ('created','pending','paid','expired',
+                                     'cancelled','refunded','chargeback')),
+  provider         TEXT NOT NULL DEFAULT 'mock' CHECK (provider = 'mock'),
+  provider_ref     TEXT UNIQUE,
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  checkout_expires_at TEXT,
+  paid_at          TEXT,
+  credited_at      TEXT,
+  ledger_transaction_id TEXT REFERENCES ledger_transactions (id),
+  entitlement_grant_id  TEXT REFERENCES entitlement_grants (id),
+  metadata_json    TEXT NOT NULL DEFAULT '{}',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_user
+  ON payment_orders (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_status
+  ON payment_orders (status, created_at);
+
+-- Eventos de webhook mock: idempotência por (provider, event_id),
+-- hash do payload (nunca o corpo cru nem segredo), assinatura e
+-- resultado do processamento para auditoria/replay.
+CREATE TABLE IF NOT EXISTS payment_events (
+  id                 TEXT PRIMARY KEY,
+  provider           TEXT NOT NULL DEFAULT 'mock',
+  event_id           TEXT NOT NULL,
+  event_type         TEXT NOT NULL,
+  order_id           TEXT REFERENCES payment_orders (id) ON DELETE SET NULL,
+  provider_ref       TEXT,
+  payload_hash       TEXT NOT NULL,
+  signature_verified INTEGER NOT NULL DEFAULT 0 CHECK (signature_verified IN (0,1)),
+  result             TEXT NOT NULL DEFAULT 'processed'
+                     CHECK (result IN ('processed','duplicate','ignored')),
+  created_at         TEXT NOT NULL,
+  UNIQUE (provider, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payment_events_order
+  ON payment_events (order_id, created_at);
+
+-- Consentimentos registados por ordem (idade 18+/responsável,
+-- termos de compra, reembolso, privacidade) com versões aceites.
+-- Sem documentos reais: KYC reforçado seria do provedor oficial.
+CREATE TABLE IF NOT EXISTS payment_consents (
+  id                    TEXT PRIMARY KEY,
+  user_id               TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  order_id              TEXT REFERENCES payment_orders (id) ON DELETE CASCADE,
+  age_18_or_guardian    INTEGER NOT NULL CHECK (age_18_or_guardian IN (0,1)),
+  terms_version         TEXT NOT NULL,
+  refund_policy_version TEXT NOT NULL,
+  privacy_version       TEXT NOT NULL,
+  accepted_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payment_consents_user
+  ON payment_consents (user_id, accepted_at);
+
+-- Reversões mock (reembolso/chargeback) ligadas à ordem e ao
+-- ledger: Prismas revertidos, falta por saldo insuficiente e
+-- suspensão de benefícios ficam registados/auditáveis.
+CREATE TABLE IF NOT EXISTS payment_reversals (
+  id                    TEXT PRIMARY KEY,
+  order_id              TEXT NOT NULL REFERENCES payment_orders (id) ON DELETE CASCADE,
+  user_id               TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id          TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  kind                  TEXT NOT NULL CHECK (kind IN ('refund','chargeback')),
+  amount_cents          INTEGER NOT NULL CHECK (amount_cents > 0),
+  prismas_reversed      INTEGER NOT NULL DEFAULT 0 CHECK (prismas_reversed >= 0),
+  prismas_shortfall     INTEGER NOT NULL DEFAULT 0 CHECK (prismas_shortfall >= 0),
+  benefits_suspended    INTEGER NOT NULL DEFAULT 0 CHECK (benefits_suspended IN (0,1)),
+  source                TEXT NOT NULL DEFAULT 'webhook_mock'
+                        CHECK (source IN ('webhook_mock','gm_mock')),
+  reason                TEXT NOT NULL DEFAULT '',
+  decided_by            TEXT,
+  ledger_transaction_id TEXT REFERENCES ledger_transactions (id),
+  idempotency_key       TEXT NOT NULL UNIQUE,
+  created_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payment_reversals_order
+  ON payment_reversals (order_id, created_at);
+
+-- Fecho diário desenhado (mock): totais BRL por dia, auditado GM.
+CREATE TABLE IF NOT EXISTS payment_daily_closes (
+  day_key      TEXT PRIMARY KEY,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  closed_by    TEXT NOT NULL DEFAULT 'gm',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS local_imports (
   character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
   user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,

@@ -36,6 +36,9 @@ const SYSTEM_ACCOUNTS = Object.freeze([
   { key: 'sys:escrow', name: 'Escrow (leilão/Market/trocas)', kind: 'escrow' },
   { key: 'sys:treasury_fees', name: 'Tesouraria (taxas/VIP Prisma)', kind: 'treasury' },
   { key: 'sys:burn', name: 'Queima (loja/consumo)', kind: 'burn' },
+  // 0.35.0 desenho sandbox/mock: emissão de Prismas de ordem paga
+  // (webhook mock confirmado) e reversões reembolso/chargeback.
+  { key: 'sys:payment_clearing', name: 'Pagamentos sandbox/mock (clearing)', kind: 'payment_clearing' },
 ]);
 
 function characterAccount(characterId) {
@@ -62,6 +65,8 @@ function counterpartyAccount(reason, amount) {
   if (r === 'vip_prisma_purchase') return 'sys:treasury_fees';
   if (r === 'refund_case') return 'sys:treasury_fees';
   if (r === 'chargeback_case') return 'sys:treasury_fees';
+  if (['payment_mock_credit', 'payment_mock_refund',
+    'payment_mock_chargeback'].includes(r)) return 'sys:payment_clearing';
   if (amount > 0) return 'sys:issuance'; // importação/ajuste/gameplay
   return 'sys:burn'; // loja/consumo/débito genérico
 }

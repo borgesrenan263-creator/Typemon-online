@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Painel GM / Concierge 0.34.0 — página web servida pelo backend em
+ * Painel GM / Concierge 0.35.0 — página web servida pelo backend em
  * GET /admin (shell sem dados) + /admin/app.js + /admin/styles.css.
  *
  * Segurança: nenhum dado nem segredo no shell; tudo exige login admin
@@ -69,6 +69,7 @@ const HTML = `<!DOCTYPE html>
       <button data-tab="listings" class="tab" type="button">Leilão/Market</button>
       <button data-tab="supremes" class="tab" type="button">Supremos</button>
       <button data-tab="ledger" class="tab" type="button">Ledger/Recompensas</button>
+      <button data-tab="payments" class="tab" type="button">Pagamentos (mock)</button>
       <button data-tab="audit" class="tab" type="button">Auditoria</button>
       <button data-tab="admins" class="tab" type="button">Admins</button>
     </nav>
@@ -172,6 +173,45 @@ const HTML = `<!DOCTYPE html>
       <ul id="ledger-refunds" class="list"></ul>
     </section>
 
+    <section id="tab-payments" class="tabpage" hidden>
+      <div class="row"><h2>Pagamentos desenhados — sandbox/mock (0.35.0)</h2>
+        <button id="refresh-payments" type="button">Atualizar</button>
+        <button id="export-payments-csv" type="button">Exportar CSV (BRL mock)</button>
+        <button id="export-payments-json" type="button">Exportar JSON (BRL mock)</button></div>
+      <p class="hint">Dinheiro real <strong>DESLIGADO</strong>
+        (payments_disabled): catálogo BRL em breve (Prismas, VIP
+        R$ 10/7d e R$ 30/30d, Fundador R$ 100), ordens mock com
+        estados criada/pendente/paga/expirada/cancelada/
+        reembolsada/chargeback, crédito só após webhook assinado
+        local ligado ao ledger. Sandbox só corre fora de
+        produção; nenhum botão cobra dinheiro real. Papéis:
+        leitura owner/gm/leitura, gerir só owner/gm, tudo auditado.</p>
+      <div id="payments-cards" class="cards"></div>
+      <h3>Alertas</h3>
+      <ul id="payments-alerts" class="list"></ul>
+      <h3>Ordens mock recentes</h3>
+      <ul id="payments-orders" class="list"></ul>
+      <h3>Reversões mock (reembolso/chargeback)</h3>
+      <ul id="payments-reversals" class="list"></ul>
+      <h3>Reconciliação provedor ↔ ordens/ledger (ficheiro mock)</h3>
+      <p class="hint">Cola linhas JSON do ficheiro de liquidação
+        mock rotulado: [{"provider_ref":"mock_...","amount_cents":1000,"status":"paid"}].
+        Divergências são nomeadas; a ação fica auditada.</p>
+      <label>Linhas do provedor (JSON)
+        <textarea id="payments-provider-rows" rows="4">[]</textarea></label>
+      <div class="actions">
+        <button id="reconcile-payments" type="button">Reconciliar (mock)</button>
+        <button id="daily-close-payments" type="button">Fecho diário (mock, owner/gm)</button>
+      </div>
+      <ul id="payments-reconciliation" class="list"></ul>
+      <h3>Fechos diários mock</h3>
+      <ul id="payments-closes" class="list"></ul>
+      <h3>Checklist de ativação (Renan — nenhum passo feito)</h3>
+      <ul id="payments-checklist" class="list"></ul>
+      <h3>Termos desenhados (compra/reembolso/privacidade/idade)</h3>
+      <ul id="payments-terms" class="list"></ul>
+    </section>
+
     <section id="tab-audit" class="tabpage" hidden>
       <div class="row"><h2>Auditoria GM (append-only, hash-chain)</h2>
         <button id="verify-audit" type="button">Verificar cadeia</button>
@@ -199,9 +239,9 @@ const HTML = `<!DOCTYPE html>
     </section>
   </div>
 </main>
-<footer><p>Typemon Online 0.34.0 · Painel GM · Moeda oficial: Real brasileiro (R$/BRL) — VIP R$ 10/7d · R$ 30/30d · Fundador R$ 100 (só referência). Prismas são virtuais;
+<footer><p>Typemon Online 0.35.0 · Painel GM · Moeda oficial: Real brasileiro (R$/BRL) — VIP R$ 10/7d · R$ 30/30d · Fundador R$ 100 (só referência). Prismas são virtuais;
   dinheiro real só com regularização fiscal em Portugal, provedor
-  oficial, termos e decisão expressa do Renan (0.34/0.35).</p></footer>
+  oficial, termos e decisão expressa do Renan (checklist 0.35).</p></footer>
 <script src="/admin/app.js"></script>
 </body>
 </html>`;
@@ -305,7 +345,7 @@ document.querySelectorAll('.tab').forEach(function(btn){
     el('tab-'+btn.dataset.tab).hidden=false;showError('');showOk('');
     var loaders={dashboard:loadDashboard,tickets:loadTickets,
       announcements:loadAnnouncements,listings:loadListings,
-      supremes:loadSupremes,audit:loadAudit,admins:loadAdmins,ledger:loadLedger};
+      supremes:loadSupremes,audit:loadAudit,admins:loadAdmins,ledger:loadLedger,payments:loadPayments};
     if(loaders[btn.dataset.tab])loaders[btn.dataset.tab]().catch(function(e){showError(e.message);});
   });
 });
@@ -667,6 +707,98 @@ el('export-ledger-csv').addEventListener('click',function(){
   exportLedger('csv').catch(function(e){showError(e.message);});});
 el('export-ledger-json').addEventListener('click',function(){
   exportLedger('json').catch(function(e){showError(e.message);});});
+
+async function loadPayments(){
+  var d=await api('/api/admin/gm/payments?status=all');
+  var c=d.counts;
+  el('payments-cards').innerHTML=
+    stat('Pagamentos reais','desligados')+
+    stat('Sandbox mock',d.sandbox_mock_available?'local ativo':'inativo (produção)')+
+    stat('Criadas',c.created.count)+stat('Pendentes',c.pending.count)+
+    stat('Pagas (mock)',c.paid.count)+
+    stat('Pagas R$ (mock)','R$ '+(c.paid.amount_cents/100).toFixed(2).replace('.',','))+
+    stat('Expiradas',c.expired.count)+stat('Canceladas',c.cancelled.count)+
+    stat('Reembolsadas',c.refunded.count)+stat('Chargeback',c.chargeback.count);
+  el('payments-alerts').innerHTML=d.alerts.length?d.alerts.map(function(a){
+    return '<li>⚠ '+esc(a.message)+'</li>';}).join(''):'<li>Sem alertas. ✓</li>';
+  el('payments-orders').innerHTML=d.orders.length?d.orders.map(function(o){
+    return '<li><strong>'+esc(o.product_name)+'</strong> · '+esc(o.amount_brl)+
+      ' · '+esc(o.status)+(o.credited?' · creditada ✓':'')+
+      ' · @'+esc(o.username||'')+' · '+esc(o.method)+
+      '<br><span class="hint">'+esc(o.id)+' · ref '+esc(o.provider_ref||'—')+
+      ' · '+esc(o.created_at)+'</span>'+
+      (o.status==='paid'?'<div class="actions">'+
+        '<button data-pay-refund="'+esc(o.id)+'">Reembolsar (mock)</button>'+
+        '<button data-pay-chargeback="'+esc(o.id)+'">Chargeback (mock)</button></div>':'')+
+      '</li>';}).join('')
+    :'<li>Sem ordens mock (sandbox só local; produção não cria ordens).</li>';
+  document.querySelectorAll('[data-pay-refund],[data-pay-chargeback]').forEach(function(b){
+    b.addEventListener('click',async function(){
+      var kind=b.hasAttribute('data-pay-refund')?'refund':'chargeback';
+      var id=kind==='refund'?b.dataset.payRefund:b.dataset.payChargeback;
+      var reason=reasonAndConfirm(kind==='refund'?'Reembolsar ordem mock':'Chargeback ordem mock');
+      if(!reason)return;
+      try{await api('/api/admin/gm/payments/orders/'+id+'/reverse',
+        {method:'POST',body:{kind:kind,reason:reason,confirm:true}});
+        showOk('Reversão mock registada no ledger.');await loadPayments();}
+      catch(e){showError(e.message);}});});
+  el('payments-reversals').innerHTML=d.reversals.length?d.reversals.map(function(r){
+    return '<li><strong>'+esc(r.kind)+'</strong> · '+esc(r.amount_brl)+
+      ' · Prismas revertidos '+esc(r.prismas_reversed)+
+      (r.prismas_shortfall?' · falta '+esc(r.prismas_shortfall):'')+
+      (r.benefits_suspended?' · benefício suspenso':'')+
+      ' · '+esc(r.source)+' · '+esc(r.created_at)+'</li>';}).join('')
+    :'<li>Sem reversões mock.</li>';
+  el('payments-closes').innerHTML=d.daily_closes.length?d.daily_closes.map(function(x){
+    return '<li>'+esc(x.day_key)+' · ordens '+esc(x.summary.orders)+
+      ' · líquido mock R$ '+((x.summary.net_cents||0)/100).toFixed(2).replace('.',',')+
+      ' · por '+esc(x.closed_by)+'</li>';}).join('')
+    :'<li>Sem fecho diário mock ainda.</li>';
+  el('payments-checklist').innerHTML=d.activation_checklist.map(function(x){
+    return '<li>□ '+esc(x)+'</li>';}).join('');
+  var terms=d.terms.texts_pt;
+  el('payments-terms').innerHTML=['purchase','refund','privacy','age'].map(function(k){
+    return '<li>'+esc(terms[k])+'</li>';}).join('');
+}
+el('refresh-payments').addEventListener('click',function(){
+  loadPayments().catch(function(e){showError(e.message);});});
+el('reconcile-payments').addEventListener('click',async function(){
+  var rows;try{rows=JSON.parse(el('payments-provider-rows').value||'[]');}
+  catch(e){showError('JSON inválido nas linhas do provedor.');return;}
+  try{var d=await api('/api/admin/gm/payments/reconciliation',
+    {method:'POST',body:{provider_rows:rows}});var r=d.reconciliation;
+    el('payments-reconciliation').innerHTML=
+      '<li>'+(r.ok?'✓ Reconciliação mock OK':'⚠ Divergências mock')+
+      ' · provedor pago R$ '+(r.provider_paid_cents/100).toFixed(2).replace('.',',')+
+      ' · ordens pagas R$ '+(r.orders_paid_cents/100).toFixed(2).replace('.',',')+
+      ' · diferença R$ '+(r.diff_cents/100).toFixed(2).replace('.',',')+'</li>'+
+      r.divergences.map(function(x){
+        return '<li>⚠ '+esc(JSON.stringify(x))+'</li>';}).join('');
+    showOk('Reconciliação mock registada (auditada).');}
+  catch(e){showError(e.message);}});
+el('daily-close-payments').addEventListener('click',async function(){
+  var reason=reasonAndConfirm('Fecho diário mock de hoje');if(!reason)return;
+  try{var d=await api('/api/admin/gm/payments/daily-close',
+    {method:'POST',body:{reason:reason,confirm:true}});
+    showOk('Fecho '+d.daily_close.day+': líquido mock R$ '+
+      (d.daily_close.net_cents/100).toFixed(2).replace('.',','));
+    await loadPayments();}
+  catch(e){showError(e.message);}});
+async function exportPayments(format){
+  var res=await fetch('/api/admin/gm/payments/export?format='+format,
+    {headers:{'Authorization':'Bearer '+token}});
+  if(!res.ok){var d={};try{d=await res.json();}catch(e){}
+    throw new Error((d.error&&d.error.message)||('Erro '+res.status));}
+  var blob=await res.blob();var a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='typemon-pagamentos-mock-brl.'+(format==='csv'?'csv':'json');
+  a.click();URL.revokeObjectURL(a.href);
+  showOk('Relatório BRL mock exportado (auditado).');
+}
+el('export-payments-csv').addEventListener('click',function(){
+  exportPayments('csv').catch(function(e){showError(e.message);});});
+el('export-payments-json').addEventListener('click',function(){
+  exportPayments('json').catch(function(e){showError(e.message);});});
 
 loadMe();
 `;

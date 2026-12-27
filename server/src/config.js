@@ -153,11 +153,27 @@ function loadConfig(overrides = {}) {
       importMaxItemQuantity: 999,
       ...(overrides.limits || {}),
     },
-    // Pagamentos reais DESATIVADOS (0.11.0): constante, sem env/override que
-    // ligue. Variáveis futuras documentadas só por nome no README
-    // (TYPEMON_PAYMENT_PROVIDER / _PUBLIC_KEY / _WEBHOOK_SECRET) não são
-    // lidas aqui e defini-las não ativa Pix/checkout/webhook.
+    // Pagamentos reais DESATIVADOS (0.11.0→0.35.0): constante, sem
+    // env/override que ligue. Definir TYPEMON_PAYMENT_* nunca ativa
+    // Pix/checkout real; ativação exige código novo + checklist
+    // (docs/pagamentos-0.35.md) + decisão expressa do Renan.
     paymentsEnabled: false,
+    // 0.35.0 sandbox/mock LOCAL do desenho de pagamentos: só fora
+    // de produção (testes/dev), com segredo de webhook só do
+    // servidor. Em produção é sempre false, mesmo com env ligada —
+    // o cliente e o painel GM nunca ligam pagamentos.
+    payments: {
+      enabled: false,
+      disabled: true,
+      mode: 'sandbox_mock_disabled',
+      sandboxMockEnabled: !isProduction && (overrides.paymentsSandboxMockEnabled !== undefined
+        ? Boolean(overrides.paymentsSandboxMockEnabled)
+        : parseBoolean(env.TYPEMON_PAYMENTS_SANDBOX_MOCK, false)),
+      webhookSecret: overrides.paymentsWebhookSecret !== undefined
+        ? overrides.paymentsWebhookSecret
+        : (env.TYPEMON_PAYMENT_WEBHOOK_SECRET || null),
+      provider: 'mock', // desenho; nenhum provedor real ligado
+    },
     // 0.23.0 TopIdle (ranking/diretório, não hospedagem): recompensa por
     // voto via webhook assinado. Sem segredo configurado, a rota responde
     // 503 e nada é creditado. Segredo só no servidor (env), nunca no cliente.

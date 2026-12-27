@@ -46,6 +46,11 @@ const PERMISSIONS = Object.freeze({
   'ledger.reconcile': ['owner', 'gm'],
   'ledger.export': ['owner', 'gm', 'leitura'],
   'refunds.manage': ['owner', 'gm'],
+  // 0.35.0 pagamentos desenhados (sandbox/mock): leitura financeira
+  // restrita; gerir reversões/fecho só owner/gm; export auditado.
+  'payments.read': ['owner', 'gm', 'leitura'],
+  'payments.manage': ['owner', 'gm'],
+  'payments.export': ['owner', 'gm', 'leitura'],
 });
 
 function permissionsFor(role) {
