@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.29.0';
+const VERSION = '0.30.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -4074,6 +4074,17 @@ function createApp(config) {
           culling_radius: 1400, max_markers: 24,
           activities: ['explorar', 'cacar', 'batalha', 'cidade', 'chat', 'menu', 'rota_viva'],
           note: 'Jogadores reais aparecem no mapa quando partilham posição; sem jogadores fictícios. NPCs são identificados como NPC.' },
+        // 0.30.0 lançamento público 1.0-beta: jornada de estreia e
+        // auditoria anunciadas sem PII/segredos (progresso é do save).
+        public_beta: { label: '1.0-beta', journey: true,
+          milestones: ['professor', 'primeira_captura', 'equipa_3',
+            'primeiro_ginasio', 'explorar', 'rota_viva', 'conta_online',
+            'social'],
+          tutorial_skippable: true, first_capture_guided: true,
+          first_gym_guided: true, retention_no_fomo: true,
+          accessibility_audit: true, empty_error_states: true,
+          payments_enabled: false,
+          note: 'Jornada de estreia de 8 marcos a partir do progresso real, tutorial pulável, retenção sem FOMO e auditoria uma-mão/acessibilidade. Sem dinheiro real.' },
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4086,7 +4097,8 @@ function createApp(config) {
           'social_polish_confirmacao_2_toques', 'topidle_kit_final',
           'rota_viva_semanal', 'conteudo_vivo_sem_fomo', 'topidle_pronto',
           'mundo_habitado_presenca_mapa', 'convites_pvp_troca_mapa',
-          'chat_contextual_baloes'],
+          'chat_contextual_baloes',
+          'public_beta_1_0', 'jornada_estreia', 'auditoria_acessibilidade'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }

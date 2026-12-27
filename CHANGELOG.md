@@ -4,6 +4,22 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.30.0] — Lançamento Público Pronto 1.0-beta
+- Live verificado só leitura: 18:55 WET ainda **0.28.0** após o
+  push 0.29.0 `4fa9657`; 19:02 já **0.29.0** (uptime 429 s,
+  `world_presence.positions=true`, pagamentos desativados) —
+  redeploy ~18:55, atrasado como antes.
+- **Jornada de estreia**: 8 marcos do progresso real (professor,
+  primeira captura, equipa de 3, primeiro ginásio, explorar, Rota
+  Viva, conta Galático, mundo habitado), próxima melhor ação na
+  página/lobby, recompensa única sem FOMO, save v20 aditivo.
+- **Auditoria 1.0-beta** no jogo (uma-mão, acessibilidade,
+  performance, feedback/legendas, vazios/erros) + lobby compactado;
+  `/api/status` com `public_beta`; prontidão 10 itens; kits
+  `docs/topidle-0.30/` e Play; site anuncia a jornada. Sem
+  cadastrar/pagar/segredos. Detalhe em
+  `docs/lancamento-publico-0.30.md`.
+
 ## [0.29.0] — Mundo Online Habitado + Lançamento
 - Live verificado só leitura: 18:42 WET ainda **0.27.0** após o
   push 0.28.0 `9f001de`; 18:50 já **0.28.0** (uptime 457 s,

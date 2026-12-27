@@ -1,4 +1,4 @@
-// Configuração pública da página oficial do Typemon Online (0.29.0).
+// Configuração pública da página oficial do Typemon Online (0.30.0).
 // Backend oficial LIVE desde 2026-12-27 (Render+Neon). Restante: preencher
 // SÓ depois do deploy/cadastro reais do Renan. Vazio = botão
 // desativado com explicação honesta; nenhum URL é inventado.

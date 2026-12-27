@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.29.0): liga botões só ao que
+// Página oficial do Typemon Online (0.30.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.29.0";
+  var CLIENT_VERSION = "0.30.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -71,7 +71,7 @@
         (data.online || 0) + " jogador(es) online • captura oficial, " +
         "presença, chat moderado, PvP, trocas e Market ligados.";
     }
-    // 0.29.0: TopIdle/Rota Viva/mundo habitado honestos a partir do
+    // 0.30.0: TopIdle/Rota Viva/mundo habitado honestos a partir do
     // status (sem URL inventada; corrige o `extra` indefinido da 0.28).
     if (statusText && data.topidle) {
       statusText.textContent += data.topidle.configured
@@ -82,6 +82,10 @@
       statusText.textContent += " 🧭 Rota Viva desta semana: " +
         data.live_content.route_name + " em " +
         data.live_content.biome_name + " (sem FOMO).";
+    }
+    if (statusText && data.public_beta && data.public_beta.journey) {
+      statusText.textContent += " ✦ 1.0-beta: jornada de estreia de " +
+        "8 marcos, tutorial pulável e auditoria de acessibilidade.";
     }
     if (statusText && data.world_presence && data.world_presence.positions) {
       statusText.textContent += " 👥 Mundo habitado: treinadores reais " +

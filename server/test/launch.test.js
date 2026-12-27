@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.29.0');
+    assert.equal(st.json.version, '0.30.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -100,12 +100,23 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.ok(st.json.world_presence.activities.includes('rota_viva'));
     assert.ok(st.json.features.includes('mundo_habitado_presenca_mapa'));
     assert.ok(st.json.features.includes('convites_pvp_troca_mapa'));
+    // 0.30.0 1.0-beta: jornada de estreia/auditoria no status.
+    assert.equal(st.json.public_beta.label, '1.0-beta');
+    assert.equal(st.json.public_beta.journey, true);
+    assert.equal(st.json.public_beta.milestones.length, 8);
+    assert.ok(st.json.public_beta.milestones.includes('primeira_captura'));
+    assert.ok(st.json.public_beta.milestones.includes('primeiro_ginasio'));
+    assert.equal(st.json.public_beta.tutorial_skippable, true);
+    assert.equal(st.json.public_beta.retention_no_fomo, true);
+    assert.equal(st.json.public_beta.payments_enabled, false);
+    assert.ok(st.json.features.includes('public_beta_1_0'));
+    assert.ok(st.json.features.includes('jornada_estreia'));
     assert.ok(!JSON.stringify(st.json).includes('WEBHOOK_SECRET'));
     assert.equal(st.headers.get('x-content-type-options'), 'nosniff');
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.29.0');
+    assert.equal(health.json.version, '0.30.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }
