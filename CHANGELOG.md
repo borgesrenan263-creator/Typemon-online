@@ -4,6 +4,23 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.29.0] — Mundo Online Habitado + Lançamento
+- Live verificado só leitura: 18:42 WET ainda **0.27.0** após o
+  push 0.28.0 `9f001de`; 18:50 já **0.28.0** (uptime 457 s,
+  `/health`+`/api/status` 200, Postgres, Rota Viva, pagamentos
+  desativados) — redeploy ~18:42, atrasado como antes.
+- **Mundo habitado**: presença real no mapa (posição x/y consentida +
+  atividade no heartbeat, TTL 90 s, colunas aditivas), marcadores com
+  placa ●/◐/○+nome+atividade, culling por distância/qualidade (+N
+  honesto), convites PvP/troca tocando no treinador ou no botão
+  👥 Perto, chat contextual e balões, privacidade/performance no
+  save v19. Nenhum jogador fictício; NPCs identificados como NPC.
+- `/api/status` com `world_presence` e features do mundo habitado;
+  prontidão de lançamento 9 itens; kits `docs/topidle-0.29/` e
+  Play; site corrige bug `extra` da 0.28 e anuncia o mundo habitado.
+  Sem cadastrar/pagar/segredos. Detalhe em
+  `docs/mundo-habitado-0.29.md`.
+
 ## [0.28.0] — Conteúdo Vivo + Lançamento TopIdle Pronto
 - Live verificado só leitura: 18:30 ainda **0.26.0** após push 0.27.0
   `051d3d1`; 18:37 já **0.27.0** (`/health`+`/api/status` 200, Postgres,

@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.28.0';
+const VERSION = '0.29.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -2534,6 +2534,9 @@ function createApp(config) {
   const PRESENCE_LOCATIONS = new Set(['cidade', 'floresta', 'praia', 'caverna',
     'vulcao', 'neve', 'ceu', 'arena', 'market', 'leilao']);
   const CHAT_CHANNELS = new Set(['galatico']);
+  // 0.29.0: atividades públicas de presença (whitelist; texto livre nunca).
+  const PRESENCE_ACTIVITIES = new Set(['explorar', 'cacar', 'batalha',
+    'cidade', 'chat', 'menu', 'rota_viva']);
   // Moderação básica original: links fora, palavrões mascarados, spam travado.
   const CHAT_BANNED = ['merda', 'caralho', 'puta', 'foda', 'cuzao', 'cuzão',
     'viado', 'bicha', 'retardado', 'idiota', 'burro'];
@@ -2586,12 +2589,26 @@ function createApp(config) {
     const character = (await ownedCharacter(user.id, body.character_id || ''));
     const location = PRESENCE_LOCATIONS.has(body.location) ? body.location : 'cidade';
     const status = ['online', 'busy', 'away'].includes(body.status) ? body.status : 'online';
-    (await db.run(`INSERT INTO presence (character_id, user_id, server_id, location, status, last_seen_at)
-      VALUES (?, ?, 'galatico', ?, ?, ?)
+    // 0.29.0 mundo habitado: posição real no mapa, só com consentimento
+    // do cliente (share_position !== false) e sempre limitada ao mundo;
+    // sem posição válida fica NULL (lista continua, marcador não).
+    // A posição é social/decorativa: nunca decide captura/economia.
+    const sharePosition = body.share_position !== false;
+    const rawX = Number(body.x); const rawY = Number(body.y);
+    const hasPosition = sharePosition && Number.isFinite(rawX) && Number.isFinite(rawY);
+    const posX = hasPosition ? Math.max(-2660, Math.min(4340, Math.round(rawX))) : null;
+    const posY = hasPosition ? Math.max(-1860, Math.min(1860, Math.round(rawY))) : null;
+    const activity = PRESENCE_ACTIVITIES.has(body.activity) ? body.activity : 'explorar';
+    (await db.run(`INSERT INTO presence (character_id, user_id, server_id, location, status, pos_x, pos_y, activity, last_seen_at)
+      VALUES (?, ?, 'galatico', ?, ?, ?, ?, ?, ?)
       ON CONFLICT (character_id) DO UPDATE SET user_id = excluded.user_id,
-        location = excluded.location, status = excluded.status, last_seen_at = excluded.last_seen_at`,
-    [character.id, user.id, location, status, nowIso()]));
-    return { status: 200, body: { ok: true, server_id: 'galatico', location, status, ttl_seconds: limitOf('presenceTtlSeconds', 90) } };
+        location = excluded.location, status = excluded.status,
+        pos_x = excluded.pos_x, pos_y = excluded.pos_y,
+        activity = excluded.activity, last_seen_at = excluded.last_seen_at`,
+    [character.id, user.id, location, status, posX, posY, activity, nowIso()]));
+    return { status: 200, body: { ok: true, server_id: 'galatico', location, status,
+      position_shared: hasPosition, activity,
+      ttl_seconds: limitOf('presenceTtlSeconds', 90) } };
   }
 
   async function handlePresenceList(req) {
@@ -2607,6 +2624,10 @@ function createApp(config) {
     const players = rows.filter((r) => !blocked.has(r.user_id)).map((r) => ({
       character_id: r.character_id, character_name: r.character_name,
       username: r.username, location: r.location, status: r.status,
+      // 0.29.0: null quando o jogador não partilha posição/cliente antigo.
+      x: r.pos_x === null || r.pos_x === undefined ? null : Number(r.pos_x),
+      y: r.pos_y === null || r.pos_y === undefined ? null : Number(r.pos_y),
+      activity: PRESENCE_ACTIVITIES.has(r.activity) ? r.activity : 'explorar',
       is_me: r.user_id === user.id, last_seen_at: r.last_seen_at,
     }));
     return { status: 200, body: { server_id: 'galatico', server_name: config.serverName, online: players.length, players } };
@@ -4046,6 +4067,13 @@ function createApp(config) {
             no_fomo: true,
             note: 'Um bioma em destaque por semana com NPC guia, missões calmas, coleção permanente e diário de campo; recompensas completas são entregues automaticamente na virada.' };
         })(),
+        // 0.29.0 mundo habitado: presença no mapa honesta (só jogadores
+        // reais com heartbeat; posição opcional/consentida, TTL 90s).
+        world_presence: { positions: true, position_optional: true,
+          ttl_seconds: (config.limits && config.limits.presenceTtlSeconds) || 90,
+          culling_radius: 1400, max_markers: 24,
+          activities: ['explorar', 'cacar', 'batalha', 'cidade', 'chat', 'menu', 'rota_viva'],
+          note: 'Jogadores reais aparecem no mapa quando partilham posição; sem jogadores fictícios. NPCs são identificados como NPC.' },
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4056,7 +4084,9 @@ function createApp(config) {
           'captura_oficial', 'supremos_serial_global', 'notificacoes',
           'rgpd_export_delete', 'topidle_webhook',
           'social_polish_confirmacao_2_toques', 'topidle_kit_final',
-          'rota_viva_semanal', 'conteudo_vivo_sem_fomo', 'topidle_pronto'],
+          'rota_viva_semanal', 'conteudo_vivo_sem_fomo', 'topidle_pronto',
+          'mundo_habitado_presenca_mapa', 'convites_pvp_troca_mapa',
+          'chat_contextual_baloes'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }

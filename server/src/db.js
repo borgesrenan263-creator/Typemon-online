@@ -430,6 +430,9 @@ CREATE TABLE IF NOT EXISTS presence (
   server_id    TEXT NOT NULL DEFAULT 'galatico',
   location     TEXT NOT NULL DEFAULT 'cidade',
   status       TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online','busy','away')),
+  pos_x        REAL,
+  pos_y        REAL,
+  activity     TEXT NOT NULL DEFAULT 'explorar',
   last_seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_presence_seen ON presence (server_id, last_seen_at);
@@ -712,6 +715,11 @@ class SqliteDb {
     addCol('encounters', 'last_attempt_key', 'last_attempt_key TEXT');
     addCol('encounters', 'last_attempt_json', 'last_attempt_json TEXT');
     addCol('encounters', 'resolved_at', 'resolved_at TEXT');
+    // 0.29.0 mundo habitado: posição/atividade de presença (aditivo;
+    // NULL = jogador não partilha posição ou cliente antigo).
+    addCol('presence', 'pos_x', 'pos_x REAL');
+    addCol('presence', 'pos_y', 'pos_y REAL');
+    addCol('presence', 'activity', "activity TEXT NOT NULL DEFAULT 'explorar'");
     this.raw.exec("UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''");
   }
 
@@ -793,6 +801,10 @@ class PostgresDb {
         await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS last_attempt_key TEXT');
         await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS last_attempt_json TEXT');
         await this.pool.query('ALTER TABLE encounters ADD COLUMN IF NOT EXISTS resolved_at TEXT');
+        // 0.29.0 mundo habitado: paridade Postgres da presença no mapa.
+        await this.pool.query('ALTER TABLE presence ADD COLUMN IF NOT EXISTS pos_x DOUBLE PRECISION');
+        await this.pool.query('ALTER TABLE presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION');
+        await this.pool.query("ALTER TABLE presence ADD COLUMN IF NOT EXISTS activity TEXT NOT NULL DEFAULT 'explorar'");
         await this.pool.query(
           "UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''",
         );

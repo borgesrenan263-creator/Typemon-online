@@ -45,7 +45,7 @@ test('0.22 health, exportação RGPD sem segredos e apagamento da conta', async 
 
   const health = await req(ctx.base, 'GET', '/health');
   assert.equal(health.status, 200);
-  assert.equal(health.json.version, '0.28.0');
+  assert.equal(health.json.version, '0.29.0');
   assert.equal(health.json.payments_enabled, false);
 
   const reg = await req(ctx.base, 'POST', '/api/auth/register', {

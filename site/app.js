@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.28.0): liga botões só ao que
+// Página oficial do Typemon Online (0.29.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.28.0";
+  var CLIENT_VERSION = "0.29.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -71,15 +71,21 @@
         (data.online || 0) + " jogador(es) online • captura oficial, " +
         "presença, chat moderado, PvP, trocas e Market ligados.";
     }
-    // 0.28.0: TopIdle honesto a partir do status (sem URL inventada).
-    if (data.topidle && statusText) {
+    // 0.29.0: TopIdle/Rota Viva/mundo habitado honestos a partir do
+    // status (sem URL inventada; corrige o `extra` indefinido da 0.28).
+    if (statusText && data.topidle) {
       statusText.textContent += data.topidle.configured
         ? " Voto TopIdle com recompensa virtual ligado."
         : " TopIdle pronto a cadastrar — votar será bónus virtual.";
-      if (data.live_content && data.live_content.route_name) {
-        extra += " 🧭 Rota Viva desta semana: " + data.live_content.route_name +
-          " em " + data.live_content.biome_name + " (sem FOMO).";
-      }
+    }
+    if (statusText && data.live_content && data.live_content.route_name) {
+      statusText.textContent += " 🧭 Rota Viva desta semana: " +
+        data.live_content.route_name + " em " +
+        data.live_content.biome_name + " (sem FOMO).";
+    }
+    if (statusText && data.world_presence && data.world_presence.positions) {
+      statusText.textContent += " 👥 Mundo habitado: treinadores reais " +
+        "aparecem no mapa (posição consentida, sem jogadores fictícios).";
     }
     return true;
   }

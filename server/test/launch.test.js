@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.28.0');
+    assert.equal(st.json.version, '0.29.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -93,12 +93,19 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.notEqual(st.json.live_content.next_biome, st.json.live_content.biome);
     assert.ok(st.json.features.includes('rota_viva_semanal'));
     assert.ok(st.json.features.includes('topidle_pronto'));
+    // 0.29.0 mundo habitado: presença no mapa honesta no status.
+    assert.equal(st.json.world_presence.positions, true);
+    assert.equal(st.json.world_presence.position_optional, true);
+    assert.equal(st.json.world_presence.ttl_seconds, 90);
+    assert.ok(st.json.world_presence.activities.includes('rota_viva'));
+    assert.ok(st.json.features.includes('mundo_habitado_presenca_mapa'));
+    assert.ok(st.json.features.includes('convites_pvp_troca_mapa'));
     assert.ok(!JSON.stringify(st.json).includes('WEBHOOK_SECRET'));
     assert.equal(st.headers.get('x-content-type-options'), 'nosniff');
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.28.0');
+    assert.equal(health.json.version, '0.29.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }
@@ -228,5 +235,53 @@ test('0.24 manutenção bloqueia mutações, métricas só admin', async () => {
     assert.equal(metrics.json.maintenance, true);
     assert.ok(metrics.json.requests >= 2);
     assert.ok(!JSON.stringify(metrics.json).includes('senha'));
+  } finally { await ctx.close(); }
+});
+
+test('0.29 mundo habitado: posição consentida/clamped, privacidade e atividade', async () => {
+  const ctx = await startApp();
+  try {
+    const ana = await player(ctx.base, 'mapa029a', 'Ana Mapa');
+    const bob = await player(ctx.base, 'mapa029b', 'Bob Mapa');
+    // Ana partilha posição (fora do mundo -> clamped) + atividade válida.
+    let hb = await req(ctx.base, 'POST', '/api/presence/heartbeat', {
+      token: ana.token,
+      body: { character_id: ana.character.id, location: 'floresta',
+        x: 99999, y: -99999, activity: 'cacar', share_position: true },
+    });
+    assert.equal(hb.status, 200, JSON.stringify(hb.json));
+    assert.equal(hb.json.position_shared, true);
+    assert.equal(hb.json.activity, 'cacar');
+    // Bob não partilha: fica na lista sem coordenadas; atividade inválida cai.
+    hb = await req(ctx.base, 'POST', '/api/presence/heartbeat', {
+      token: bob.token,
+      body: { character_id: bob.character.id, location: 'cidade',
+        x: 100, y: 200, activity: 'texto livre <script>', share_position: false },
+    });
+    assert.equal(hb.json.position_shared, false);
+    assert.equal(hb.json.activity, 'explorar');
+    const list = await req(ctx.base, 'GET', '/api/presence', { token: ana.token });
+    assert.equal(list.status, 200);
+    const anaRow = list.json.players.find((r) => r.character_id === ana.character.id);
+    const bobRow = list.json.players.find((r) => r.character_id === bob.character.id);
+    assert.equal(anaRow.x, 4340); assert.equal(anaRow.y, -1860);
+    assert.equal(anaRow.activity, 'cacar');
+    assert.equal(bobRow.x, null); assert.equal(bobRow.y, null);
+    // Cliente antigo sem x/y: presença continua, sem marcador inventado.
+    hb = await req(ctx.base, 'POST', '/api/presence/heartbeat', {
+      token: bob.token,
+      body: { character_id: bob.character.id, location: 'praia' },
+    });
+    assert.equal(hb.json.position_shared, false);
+    const list2 = await req(ctx.base, 'GET', '/api/presence', { token: ana.token });
+    const bob2 = list2.json.players.find((r) => r.character_id === bob.character.id);
+    assert.equal(bob2.x, null); assert.equal(bob2.location, 'praia');
+    // Posição não-numérica nunca rebenta nem vira coordenada.
+    hb = await req(ctx.base, 'POST', '/api/presence/heartbeat', {
+      token: ana.token,
+      body: { character_id: ana.character.id, x: 'abc', y: null },
+    });
+    assert.equal(hb.status, 200);
+    assert.equal(hb.json.position_shared, false);
   } finally { await ctx.close(); }
 });

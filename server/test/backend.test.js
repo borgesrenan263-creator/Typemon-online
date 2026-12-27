@@ -85,7 +85,7 @@ test('health, headers de segurança e CORS', async () => {
     const res = await req(ctx.base, 'GET', '/health');
     assert.equal(res.status, 200);
     assert.equal(res.json.status, 'ok');
-    assert.equal(res.json.version, '0.28.0');
+    assert.equal(res.json.version, '0.29.0');
     assert.equal(res.json.payments_enabled, false);
     assert.equal(res.json.servers[0].id, 'galatico');
     assert.equal(res.json.servers[0].status, 'online');
