@@ -1,4 +1,4 @@
-# Blueprint do Render — Typemon Online 0.33.0 (GM/concierge seguro) (backend + página oficial)
+# Blueprint do Render — Typemon Online 0.34.0 (ledger Prisma + recompensas) (backend + página oficial)
 # Guia completo em português: docs/lancamento-online-0.24.md
 #
 # Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
@@ -52,6 +52,16 @@
 # announcements e abrir /admin (login GM com ADMIN_TOKEN bootstrap).
 # Moeda oficial BRL/R$; VIP teste 1 dia/1x; Fundador sem grátis.
 # Guia: docs/gm-concierge-0.33.md
+# 0.34.0: às 19:54 WET o live já era 0.33.0 (redeploy 0.33 entrou,
+# Postgres, payments_enabled:false, painel GM/tickets ativos, online 0;
+# TopIdle ainda sem cadastro, prémio de voto antigo sem Catchboll).
+# Confirmar painel Auto-Deploy=Yes/Branch=main/Root=server ou Manual
+# Deploy; confirmar /health -> 0.34.0 + ledger_prisma e /api/status ->
+# ledger_rewards (calendário 30 dias, dia 30 Lendário S + 10 Prismas,
+# VIP 7d por 10 Prismas, voto com Catchboll). A abertura do ledger
+# corre no arranque sem perder/duplicar saldos. Dinheiro real continua
+# desligado; nenhuma variável nova é necessária.
+# Guia: docs/ledger-recompensas-0.34.md
 services:
   - type: web
     name: typemon-online-server

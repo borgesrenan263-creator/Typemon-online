@@ -76,7 +76,7 @@ test('0.23 TopIdle: voto válido paga uma vez, duplicado 409, teste não paga', 
   t.after(() => ctx.close());
 
   const health = await req(ctx.base, 'GET', '/health');
-  assert.equal(health.json.version, '0.33.0');
+  assert.equal(health.json.version, '0.34.0');
   assert.equal(health.json.payments_enabled, false);
 
   const reg = await req(ctx.base, 'POST', '/api/auth/register', {
@@ -124,7 +124,7 @@ test('0.23 TopIdle: voto válido paga uma vez, duplicado 409, teste não paga', 
     ...vote, eventId: 'evt_teste_023_b',
   });
   assert.equal(corrected.status, 200, corrected.text);
-  assert.equal(corrected.json.rewards.length, 2); // Prismas + item
+  assert.equal(corrected.json.rewards.length, 3); // 0.34: Prismas + Isca + Catchboll Rara
 
   // Voto válido paga; repetição do mesmo eventId -> 409 sem duplicar.
   const paid = await webhook(ctx.base, vote);
@@ -134,7 +134,10 @@ test('0.23 TopIdle: voto válido paga uma vez, duplicado 409, teste não paga', 
 
   rewards = await req(ctx.base, 'GET', '/api/rewards', { token });
   const pending = rewards.json.rewards.filter((r) => r.status === 'pending');
-  assert.equal(pending.length, 4); // 2 votos × (Prismas + item)
+  assert.equal(pending.length, 6); // 2 votos × (Prismas + Isca + Catchboll)
+  const catchbolls = pending.filter((r) => r.item_id === 'ball_rara');
+  assert.equal(catchbolls.length, 2);
+  assert.ok(catchbolls.every((r) => r.quantity === 2));
   const prismas = pending.filter((r) => r.currency === 'prismas');
   assert.equal(prismas.length, 2);
   assert.ok(prismas.every((r) => r.amount === 5 && r.reason === 'topidle_vote'));

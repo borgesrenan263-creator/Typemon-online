@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.33.0): liga botões só ao que
+// Página oficial do Typemon Online (0.34.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.33.0";
+  var CLIENT_VERSION = "0.34.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -102,6 +102,13 @@
     if (statusText && data.gm && data.gm.panel) {
       statusText.textContent += " 🎫 Suporte GM: painel seguro, tickets " +
         "e anúncios in-game (Prismas virtuais, dinheiro real desligado).";
+    }
+    if (statusText && data.ledger_rewards &&
+        data.ledger_rewards.login_calendar_days) {
+      statusText.textContent += " 🎁 Recompensas: login 30 dias " +
+        "(dia 30: Lendário S + 10 Prismas = VIP 7 dias), presença " +
+        "ativa anti-AFK e voto com Catchboll; ledger Prisma em " +
+        "dupla entrada (dinheiro real desligado).";
     }
     if (statusText && data.announcements && data.announcements.length) {
       statusText.textContent += " 📣 Anúncio da equipa: " +

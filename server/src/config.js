@@ -204,6 +204,10 @@ function loadConfig(overrides = {}) {
       ? overrides.encounterRollOverride : null,
     captureRandom: typeof overrides.captureRandom === 'function'
       ? overrides.captureRandom : null,
+    // Só para testes locais (nunca lido do ambiente): relógio das
+    // recompensas login/presença/VIP-Prisma (dia America/Sao_Paulo).
+    rewardNowMs: typeof overrides.rewardNowMs === 'function'
+      ? overrides.rewardNowMs : null,
     logger: overrides.logger || null, // função (linha string) opcional; nunca recebe segredos
   };
 }

@@ -4,6 +4,26 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.34.0] — Ledger Prisma + Recompensas
+- Live verificado só leitura: **0.33.0** a 2026-12-27 19:54 WET
+  (redeploy 0.33 entrou, Postgres, pagamentos desativados, online 0,
+  TopIdle ainda sem cadastro). 0.34.0 após push+redeploy.
+- **Ledger Prisma em dupla entrada**: emissão/recompensas/escrow/
+  tesouraria-taxas/queima, carteira por personagem, idempotência,
+  anti-saldo-negativo, abertura dos saldos existentes sem
+  perder/duplicar, reconciliação com divergências nomeadas,
+  relatórios BRL CSV/JSON auditados por papel, reembolso/chargeback
+  virtual/mock. 1 Prisma = R$ 1,00 só referência, sem resgate.
+- **Recompensas**: login diário 30 dias sem reset (Catchboll
+  comum→rara→épica, moedas crescentes, dia 30 = Lendário rank S +
+  10 Prismas), presença ativa anti-AFK 15–240 min, voto TopIdle com
+  2× Catchboll Rara, **VIP 7 dias por 10 Prismas** virtuais
+  (Fundador só R$ 100, sem compra por Prismas; teste 1 dia/1x).
+  Dinheiro real desligado. Save v24, kits 0.34, site
+  ledger/recompensas. Detalhe em `docs/ledger-recompensas-0.34.md`.
+- Próximo: 0.35 pagamento oficial desenhado atrás de
+  `payments_disabled` (sandbox/mock).
+
 ## [0.33.0] — GM/Concierge seguro
 - Live verificado só leitura: 19:36 WET ainda **0.31.0**; 19:37 já
   **0.32.0** (redeploy entrou, Postgres, pagamentos desativados,

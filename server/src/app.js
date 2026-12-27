@@ -8,9 +8,10 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const gm = require('./gm');
 const gmPage = require('./gm_page');
+const ledger = require('./ledger');
 const crypto = require('node:crypto');
 
-const VERSION = '0.33.0';
+const VERSION = '0.34.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -386,6 +387,288 @@ function createApp(config) {
     return row.balance;
   }
 
+  // ---------- 0.34.0 Ledger Prisma (dupla entrada) ----------
+  // wallet_ledger continua a ser o saldo rápido do personagem; cada
+  // movimento espelha-se aqui em dupla entrada (débitos = créditos)
+  // com conta do sistema contrapartida (emissão/recompensas/escrow/
+  // tesouraria/queima). Reconciliação prova: soma ledger = saldos.
+  async function ensureLedgerAccount(accountKey, currency, characterId) {
+    const kind = accountKey.startsWith('char:')
+      ? 'character'
+      : (ledger.SYSTEM_ACCOUNTS.find((a) => a.key === accountKey) || {}).kind || 'system';
+    await db.run(`INSERT OR IGNORE INTO ledger_accounts
+      (account_key, currency, kind, character_id, created_at)
+      VALUES (?, ?, ?, ?, ?)`,
+    [accountKey, currency, kind, characterId || null, nowIso()]);
+  }
+
+  async function ledgerAccountBalance(accountKey, currency) {
+    const row = await db.get(`SELECT COALESCE(SUM(credit - debit), 0) AS balance
+      FROM ledger_entries WHERE account_key = ? AND currency = ?`,
+    [accountKey, currency]);
+    return Number(row.balance) || 0;
+  }
+
+  /**
+   * Posta uma transação balanceada. Dentro de transação do chamador.
+   * Idempotente por idempotency_key; conta de personagem nunca fica
+   * negativa (anti-duplicação/anti-saldo-negativo transacional).
+   */
+  async function postLedgerTransaction(options) {
+    const entries = (options.entries || []).map((entry) => ({
+      account: entry.account,
+      character_id: entry.character_id || null,
+      currency: entry.currency || 'prismas',
+      debit: entry.debit || 0,
+      credit: entry.credit || 0,
+    }));
+    try {
+      ledger.validateBalancedEntries(entries);
+    } catch (err) {
+      throw new ApiError(422, 'ledger_unbalanced', err.message);
+    }
+    const totalPrismas = entries
+      .filter((e) => e.currency === 'prismas')
+      .reduce((sum, e) => sum + e.debit, 0);
+    if (totalPrismas > ledger.LEDGER_LIMITS.maxSingleTransactionPrismas) {
+      throw new ApiError(422, 'ledger_limit',
+        'Transação acima do limite do ledger Prisma.');
+    }
+    if (options.idempotencyKey) {
+      const existing = await db.get(
+        'SELECT * FROM ledger_transactions WHERE idempotency_key = ?',
+        [options.idempotencyKey]);
+      if (existing) return { transaction: existing, duplicate: true };
+    }
+    // Anti-saldo-negativo: saldo final de cada conta de personagem.
+    const deltas = new Map();
+    for (const entry of entries) {
+      if (!entry.account.startsWith('char:')) continue;
+      const key = `${entry.account}|${entry.currency}`;
+      deltas.set(key, (deltas.get(key) || 0) + entry.credit - entry.debit);
+    }
+    for (const [key, delta] of deltas) {
+      const [account, currency] = key.split('|');
+      const balance = await ledgerAccountBalance(account, currency);
+      if (balance + delta < 0) {
+        throw new ApiError(422, 'insufficient_balance', 'Saldo insuficiente.');
+      }
+    }
+    const tx = {
+      id: security.newId(),
+      kind: options.kind || 'adjustment',
+      reason: options.reason || '',
+      idempotency_key: options.idempotencyKey || null,
+      reference_type: options.referenceType || null,
+      reference_id: options.referenceId || null,
+      actor_type: options.actorType || 'system',
+      actor_id: options.actorId || null,
+      metadata_json: JSON.stringify(options.metadata || {}),
+      created_at: nowIso(),
+    };
+    await db.run(`INSERT INTO ledger_transactions
+      (id, kind, reason, idempotency_key, reference_type, reference_id,
+       actor_type, actor_id, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [tx.id, tx.kind, tx.reason, tx.idempotency_key, tx.reference_type,
+      tx.reference_id, tx.actor_type, tx.actor_id, tx.metadata_json,
+      tx.created_at]);
+    for (const entry of entries) {
+      await ensureLedgerAccount(entry.account, entry.currency, entry.character_id);
+      await db.run(`INSERT INTO ledger_entries
+        (id, transaction_id, account_key, character_id, currency,
+         debit, credit, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [security.newId(), tx.id, entry.account, entry.character_id,
+        entry.currency, entry.debit, entry.credit, tx.created_at]);
+    }
+    return { transaction: tx, duplicate: false };
+  }
+
+  /** Escrow ativo esperado: lances de leilão + escrows de trocas. */
+  async function activeEscrowTotal() {
+    const bids = await db.get(`SELECT COALESCE(SUM(escrow_amount), 0) AS total
+      FROM auction_bids WHERE status = 'active'`);
+    const trades = await db.get(`SELECT COALESCE(SUM(initiator_escrow
+      + target_escrow), 0) AS total FROM trades
+      WHERE status IN ('proposed', 'accepted')`);
+    return (Number(bids.total) || 0) + (Number(trades.total) || 0);
+  }
+
+  /**
+   * Abertura/migração do ledger (0.34.0): saldos existentes entram
+   * como emissão→personagem, taxas históricas emissão→tesouraria e
+   * escrow ativo emissão→escrow, só pela DIFERENÇA para o ledger
+   * atual. Reexecutar é no-op; nunca perde nem duplica saldo.
+   */
+  async function migrateLedgerOpening(actorName = 'system') {
+    return db.transaction(async () => {
+      const summary = { characters: 0, character_openings: 0,
+        treasury_opening: 0, escrow_opening: 0 };
+      const groups = await db.all(`SELECT character_id, currency,
+        COALESCE(SUM(amount), 0) AS balance FROM wallet_ledger
+        GROUP BY character_id, currency`);
+      for (const group of groups) {
+        summary.characters += 1;
+        const account = ledger.characterAccount(group.character_id);
+        const current = await ledgerAccountBalance(account, group.currency);
+        const diff = (Number(group.balance) || 0) - current;
+        if (diff === 0) continue;
+        const amount = Math.abs(diff);
+        await postLedgerTransaction({
+          kind: 'opening', reason: 'ledger_opening',
+          idempotencyKey: `opening:${group.character_id}:${group.currency}:${current}->${group.balance}`,
+          referenceType: 'character', referenceId: group.character_id,
+          actorType: 'system', actorId: actorName,
+          metadata: { wallet_balance: Number(group.balance) || 0, ledger_before: current },
+          entries: diff > 0
+            ? [{ account: 'sys:issuance', currency: group.currency, debit: amount },
+              { account, character_id: group.character_id, currency: group.currency, credit: amount }]
+            : [{ account, character_id: group.character_id, currency: group.currency, debit: amount },
+              { account: 'sys:issuance', currency: group.currency, credit: amount }],
+        });
+        summary.character_openings += 1;
+      }
+      const treasuryLegacy = await db.get(`SELECT COALESCE(SUM(amount), 0) AS total
+        FROM treasury_ledger WHERE currency = 'prismas'`);
+      const treasuryCurrent = await ledgerAccountBalance('sys:treasury_fees', 'prismas');
+      // Tesouraria também recebe VIP por Prismas/reembolsos (fora do
+      // treasury_ledger legado): abertura só corrige falta histórica,
+      // nunca retira receita já registada no ledger.
+      const treasuryDiff = (Number(treasuryLegacy.total) || 0) - treasuryCurrent;
+      if (treasuryDiff > 0) {
+        await postLedgerTransaction({
+          kind: 'opening', reason: 'ledger_opening_treasury',
+          idempotencyKey: `opening:treasury:${treasuryCurrent}->${treasuryLegacy.total}`,
+          actorType: 'system', actorId: actorName,
+          entries: [
+            { account: 'sys:issuance', debit: treasuryDiff },
+            { account: 'sys:treasury_fees', credit: treasuryDiff },
+          ],
+        });
+        summary.treasury_opening = treasuryDiff;
+      }
+      const escrowExpected = await activeEscrowTotal();
+      const escrowCurrent = await ledgerAccountBalance('sys:escrow', 'prismas');
+      const escrowDiff = escrowExpected - escrowCurrent;
+      if (escrowDiff !== 0) {
+        const amount = Math.abs(escrowDiff);
+        await postLedgerTransaction({
+          kind: 'opening', reason: 'ledger_opening_escrow',
+          idempotencyKey: `opening:escrow:${escrowCurrent}->${escrowExpected}`,
+          actorType: 'system', actorId: actorName,
+          entries: escrowDiff > 0
+            ? [{ account: 'sys:issuance', debit: amount },
+              { account: 'sys:escrow', credit: amount }]
+            : [{ account: 'sys:escrow', debit: amount },
+              { account: 'sys:issuance', credit: amount }],
+        });
+        summary.escrow_opening = escrowDiff;
+      }
+      return summary;
+    });
+  }
+
+  /** Reconciliação completa: divergências nomeadas, nunca escondidas. */
+  async function reconcileLedger() {
+    const divergences = [];
+    const unbalanced = await db.all(`SELECT transaction_id, currency,
+      SUM(debit) AS debits, SUM(credit) AS credits FROM ledger_entries
+      GROUP BY transaction_id, currency HAVING SUM(debit) <> SUM(credit)`);
+    for (const row of unbalanced) {
+      divergences.push({ type: 'unbalanced_transaction',
+        transaction_id: row.transaction_id, currency: row.currency,
+        debits: Number(row.debits), credits: Number(row.credits) });
+    }
+    const walletGroups = await db.all(`SELECT character_id, currency,
+      COALESCE(SUM(amount), 0) AS balance FROM wallet_ledger
+      GROUP BY character_id, currency`);
+    const seen = new Set();
+    for (const group of walletGroups) {
+      seen.add(`${group.character_id}|${group.currency}`);
+      const ledgerBalance = await ledgerAccountBalance(
+        ledger.characterAccount(group.character_id), group.currency);
+      if (ledgerBalance !== (Number(group.balance) || 0)) {
+        divergences.push({ type: 'character_balance',
+          character_id: group.character_id, currency: group.currency,
+          wallet_balance: Number(group.balance) || 0,
+          ledger_balance: ledgerBalance,
+          diff: ledgerBalance - (Number(group.balance) || 0) });
+      }
+    }
+    const ledgerChars = await db.all(`SELECT character_id, currency,
+      COALESCE(SUM(credit - debit), 0) AS balance FROM ledger_entries
+      WHERE character_id IS NOT NULL GROUP BY character_id, currency`);
+    for (const row of ledgerChars) {
+      if (!seen.has(`${row.character_id}|${row.currency}`)
+        && Number(row.balance) !== 0) {
+        divergences.push({ type: 'character_balance',
+          character_id: row.character_id, currency: row.currency,
+          wallet_balance: 0, ledger_balance: Number(row.balance),
+          diff: Number(row.balance) });
+      }
+    }
+    const escrowLedger = await ledgerAccountBalance('sys:escrow', 'prismas');
+    const escrowActive = await activeEscrowTotal();
+    if (escrowLedger !== escrowActive) {
+      divergences.push({ type: 'escrow', ledger_balance: escrowLedger,
+        active_escrow: escrowActive, diff: escrowLedger - escrowActive });
+    }
+    const treasuryLedger = await ledgerAccountBalance('sys:treasury_fees', 'prismas');
+    const treasuryLegacyRow = await db.get(`SELECT COALESCE(SUM(amount), 0) AS total
+      FROM treasury_ledger WHERE currency = 'prismas'`);
+    const treasuryLegacy = Number(treasuryLegacyRow.total) || 0;
+    // Taxas no ledger têm de igualar o treasury_ledger legado; o
+    // saldo total da tesouraria pode ficar negativo por reembolso
+    // mock aprovado sem receita prévia (passivo registado, não erro
+    // de reconciliação).
+    const feeRow = await db.get(`SELECT COALESCE(SUM(e.credit - e.debit), 0)
+        AS total FROM ledger_entries e
+      JOIN ledger_transactions tx ON tx.id = e.transaction_id
+      WHERE e.account_key = 'sys:treasury_fees' AND e.currency = 'prismas'
+        AND tx.kind IN ('auction_fee', 'market_fee', 'opening')`);
+    const feeLedger = Number(feeRow.total) || 0;
+    if (feeLedger !== treasuryLegacy) {
+      divergences.push({ type: 'treasury_fees_mismatch',
+        ledger_fees: feeLedger, legacy_fees: treasuryLegacy,
+        diff: feeLedger - treasuryLegacy });
+    }
+    const accounts = [];
+    for (const sys of ledger.SYSTEM_ACCOUNTS) {
+      for (const currency of ['prismas', 'moedas']) {
+        const balance = await ledgerAccountBalance(sys.key, currency);
+        if (balance !== 0 || currency === 'prismas') {
+          accounts.push({ account: sys.key, name: sys.name, currency,
+            balance,
+            brl_reference_cents: currency === 'prismas'
+              ? balance * ledger.PRISMA_BRL_REFERENCE_CENTS : null });
+        }
+      }
+    }
+    const totals = await db.get(`SELECT COALESCE(SUM(debit), 0) AS debits,
+      COALESCE(SUM(credit), 0) AS credits, COUNT(*) AS entries
+      FROM ledger_entries`);
+    const txCount = await db.get(
+      'SELECT COUNT(*) AS n FROM ledger_transactions');
+    return {
+      ok: divergences.length === 0,
+      divergences,
+      accounts,
+      characters_checked: walletGroups.length,
+      transactions: Number(txCount.n) || 0,
+      entries: Number(totals.entries) || 0,
+      total_debits: Number(totals.debits) || 0,
+      total_credits: Number(totals.credits) || 0,
+      escrow: { ledger_balance: escrowLedger, active_escrow: escrowActive },
+      treasury: { ledger_balance: treasuryLedger, legacy_fees: treasuryLegacy,
+        brl_reference_cents: treasuryLedger * ledger.PRISMA_BRL_REFERENCE_CENTS },
+      prisma_brl_reference_cents: ledger.PRISMA_BRL_REFERENCE_CENTS,
+      payments_enabled: false,
+      note: 'Prismas virtuais; BRL é referência contabilística '
+        + '(1 Prisma = R$ 1,00), sem resgate em dinheiro.',
+    };
+  }
+
   /** Aplica lançamento na carteira. Deve ser chamado dentro de transação. */
   async function applyWalletDelta(characterId, currency, amount, reason, idempotencyKey) {
     if (idempotencyKey) {
@@ -413,6 +696,46 @@ function createApp(config) {
       (id, character_id, currency, amount, balance_after, reason, idempotency_key, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [entry.id, entry.character_id, entry.currency, entry.amount,
         entry.balance_after, entry.reason, entry.idempotency_key, entry.created_at]));
+    // Abertura preguiçosa por personagem/moeda: se a carteira legada
+    // ainda não estava no ledger (banco pré-0.34 sem migração de
+    // arranque), a diferença entra como emissão antes do movimento.
+    {
+      const walletBefore = balance - amount;
+      const ledgerBefore = await ledgerAccountBalance(
+        ledger.characterAccount(characterId), currency);
+      const openingDiff = walletBefore - ledgerBefore;
+      if (openingDiff !== 0) {
+        const openingAmount = Math.abs(openingDiff);
+        const charAcct = ledger.characterAccount(characterId);
+        await postLedgerTransaction({
+          kind: 'opening', reason: 'ledger_opening_lazy',
+          idempotencyKey: `opening:${characterId}:${currency}:${ledgerBefore}->${walletBefore}`,
+          referenceType: 'character', referenceId: characterId,
+          entries: openingDiff > 0
+            ? [{ account: 'sys:issuance', currency, debit: openingAmount },
+              { account: charAcct, character_id: characterId, currency, credit: openingAmount }]
+            : [{ account: charAcct, character_id: characterId, currency, debit: openingAmount },
+              { account: 'sys:issuance', currency, credit: openingAmount }],
+        });
+      }
+    }
+    // 0.34.0 dupla entrada: contrapartida do sistema por razão
+    // (escrow fecha leilão/Market/trocas; recompensas/VIP/queima).
+    const counterparty = ledger.counterpartyAccount(reason, amount);
+    const charAccount = ledger.characterAccount(characterId);
+    const magnitude = Math.abs(amount);
+    await postLedgerTransaction({
+      kind: reason, reason,
+      idempotencyKey: `wallet:${entry.id}`,
+      referenceType: 'wallet_ledger', referenceId: entry.id,
+      metadata: { character_id: characterId, currency, amount,
+        balance_after: balance, wallet_idempotency_key: idempotencyKey || null },
+      entries: amount > 0
+        ? [{ account: counterparty, currency, debit: magnitude },
+          { account: charAccount, character_id: characterId, currency, credit: magnitude }]
+        : [{ account: charAccount, character_id: characterId, currency, debit: magnitude },
+          { account: counterparty, currency, credit: magnitude }],
+    });
     return { entry, balance, duplicate: false };
   }
 
@@ -644,6 +967,17 @@ function createApp(config) {
       (await db.run(`INSERT OR IGNORE INTO treasury_ledger
         (id, currency, amount, reason, auction_id, idempotency_key, created_at)
         VALUES (?, 'prismas', ?, 'auction_fee', ?, ?, ?)`, [security.newId(), fee, auction.id, `auction:${auction.id}:fee`, nowIso()]));
+      // 0.34.0: taxa 5% registada em dupla entrada escrow→tesouraria.
+      await postLedgerTransaction({
+        kind: 'auction_fee', reason: 'auction_fee',
+        idempotencyKey: `ledger:auction:${auction.id}:fee`,
+        referenceType: 'auction', referenceId: auction.id,
+        metadata: { price, fee_percent: auctionFeePercent() },
+        entries: [
+          { account: 'sys:escrow', debit: fee },
+          { account: 'sys:treasury_fees', credit: fee },
+        ],
+      });
     }
     return fee;
   }
@@ -1277,6 +1611,19 @@ function createApp(config) {
           [rewardId, user.id, rewardPrismas, createdAt, `topidle:${eventId}:prismas`]);
         rewardIds.push(rewardId);
       }
+      // 0.34.0 (Renan): voto também dá Catchboll Rara.
+      {
+        const ballRewardId = security.newId();
+        await db.run(`INSERT INTO rewards
+          (id, user_id, reward_type, currency, amount, item_id, quantity,
+           reason, status, created_by, created_at, idempotency_key)
+          VALUES (?, ?, 'item', NULL, NULL, ?, ?,
+           'topidle_vote', 'pending', 'topidle', ?, ?)`,
+          [ballRewardId, user.id, ledger.TOPIDLE_REWARD_BALL.item_id,
+            ledger.TOPIDLE_REWARD_BALL.quantity, createdAt,
+            `topidle:${eventId}:catchboll`]);
+        rewardIds.push(ballRewardId);
+      }
       if (rewardItem && rewardItemQty > 0) {
         const rewardId = security.newId();
         await db.run(`INSERT INTO rewards
@@ -1300,10 +1647,12 @@ function createApp(config) {
       await notify(user.id, character ? character.id : null, 'topidle_vote',
         `🗳 Obrigado pelo voto no TopIdle! Recompensa pronta a reclamar: `
         + `${rewardPrismas} Prismas virtuais`
-        + (rewardItem ? ` + ${rewardItemQty}× ${rewardItem}` : '') + '.',
+        + (rewardItem ? ` + ${rewardItemQty}× ${rewardItem}` : '')
+        + ` + ${ledger.TOPIDLE_REWARD_BALL.quantity}× Catchboll Rara` + '.',
         { event_id: eventId, reward_ids: rewardIds });
       await audit('system', user.id, 'topidle.vote_reward', 'user', user.id,
-        { event_id: eventId, prismas: rewardPrismas, item: rewardItem || null }, ip);
+        { event_id: eventId, prismas: rewardPrismas, item: rewardItem || null,
+          catchboll: ledger.TOPIDLE_REWARD_BALL }, ip);
       return { duplicate: false, rewardIds };
     });
     if (result.duplicate) {
@@ -1355,6 +1704,373 @@ function createApp(config) {
       status: 200,
       body: { reward: publicReward(claimed), already_claimed: claimed.status === 'claimed' && reward.status !== 'pending' },
     };
+  }
+
+  // ---------- 0.34.0 recompensas presença/login/voto ----------
+  // Server-authoritative e idempotentes: calendário de login de 30
+  // dias acumulados (sem reset punitivo), marcos de presença ativa
+  // anti-AFK e voto TopIdle com Catchboll. Dia = America/Sao_Paulo,
+  // relógio sempre do servidor. Reclamações são por CONTA (trocar de
+  // personagem não duplica); o personagem escolhido recebe.
+  function rewardNowDate() {
+    return new Date(config.rewardNowMs ? config.rewardNowMs() : Date.now());
+  }
+
+  function rewardTodayKey() {
+    return ledger.rewardDayKey(rewardNowDate());
+  }
+
+  async function grantRewardBundle(user, character, reward, reason, claimKey) {
+    const granted = { moedas: 0, prismas: 0, items: [], legendary: null };
+    if (reward.moedas > 0) {
+      await applyWalletDelta(character.id, 'moedas', reward.moedas,
+        reason, `${claimKey}:moedas`);
+      granted.moedas = reward.moedas;
+    }
+    if (reward.prismas > 0) {
+      await applyWalletDelta(character.id, 'prismas', reward.prismas,
+        reason, `${claimKey}:prismas`);
+      granted.prismas = reward.prismas;
+    }
+    for (const item of reward.items || []) {
+      await applyInventoryDelta(character.id, item.item_id, item.quantity);
+      granted.items.push({ item_id: item.item_id, quantity: item.quantity });
+    }
+    return granted;
+  }
+
+  async function loginCalendarState(userId) {
+    const claims = await db.all(`SELECT * FROM reward_claims
+      WHERE user_id = ? AND claim_type = 'login' ORDER BY created_at, id`,
+    [userId]);
+    const total = claims.length;
+    const today = rewardTodayKey();
+    const claimedToday = claims.some((c) => c.claim_date === today);
+    const completedCycles = Math.floor(total / 30);
+    let cycle = completedCycles + 1;
+    let progress = total % 30;
+    // Fechou o dia 30 hoje: mostrar ciclo completo até amanhã.
+    if (progress === 0 && total > 0 && claimedToday) {
+      cycle = completedCycles;
+      progress = 30;
+    }
+    const canClaim = !claimedToday;
+    const nextDay = canClaim ? progress + 1 : null;
+    const calendar = ledger.LOGIN_CALENDAR.map((entry) => ({
+      day: entry.day, moedas: entry.moedas, prismas: entry.prismas,
+      items: entry.items, legendary_rank_s: entry.legendary_rank_s,
+      status: entry.day <= progress ? 'claimed'
+        : (entry.day === nextDay ? 'available' : 'locked'),
+    }));
+    return {
+      cycle, progress_days: progress, total_login_days: total,
+      completed_cycles: completedCycles, claimed_today: claimedToday,
+      can_claim_today: canClaim, next_day: nextDay,
+      next_reward: nextDay ? ledger.loginRewardForDay(nextDay) : null,
+      calendar,
+      legendary_species_next: ledger.legendarySpeciesFor(
+        progress === 30 ? cycle : cycle, rewardNowDate()),
+      day_key: today, timezone: 'America/Sao_Paulo',
+      rule: 'Contam dias de login acumulados (não precisam ser '
+        + 'consecutivos; falhar um dia nunca reseta). Uma reclamação '
+        + 'por dia por conta. Dia 30: 1 Lendário rank S + 10 Prismas.',
+    };
+  }
+
+  async function presenceState(userId) {
+    const today = rewardTodayKey();
+    const activity = await db.get(`SELECT * FROM presence_activity
+      WHERE user_id = ? AND day_key = ?`, [userId, today]);
+    const activeSeconds = activity ? Number(activity.active_seconds) || 0 : 0;
+    const claims = await db.all(`SELECT milestone FROM reward_claims
+      WHERE user_id = ? AND claim_type = 'presence' AND claim_date = ?`,
+    [userId, today]);
+    const claimed = new Set(claims.map((c) => Number(c.milestone)));
+    const milestones = ledger.PRESENCE_MILESTONES.map((m) => ({
+      minutes: m.minutes, moedas: m.moedas, prismas: m.prismas,
+      items: m.items,
+      status: claimed.has(m.minutes) ? 'claimed'
+        : (activeSeconds >= m.minutes * 60 ? 'available' : 'locked'),
+      progress_seconds: Math.min(activeSeconds, m.minutes * 60),
+      required_seconds: m.minutes * 60,
+    }));
+    return {
+      day_key: today, timezone: 'America/Sao_Paulo',
+      active_seconds: activeSeconds,
+      active_minutes: Math.floor(activeSeconds / 60),
+      daily_cap_minutes: ledger.PRESENCE_DAILY_CAP_MINUTES,
+      heartbeat_count: activity ? Number(activity.heartbeat_count) || 0 : 0,
+      interaction_count: activity ? Number(activity.interaction_count) || 0 : 0,
+      milestones,
+      rule: 'Presença ATIVA: heartbeat com interação no jogo (mover, '
+        + 'batalhar, menus). App aberta/AFK não conta. Teto diário '
+        + '240 min; uma reclamação por marco/dia/conta.',
+    };
+  }
+
+  async function rewardsStatus(user, character) {
+    const login = await loginCalendarState(user.id);
+    const presence = await presenceState(user.id);
+    const balances = {
+      prismas: await walletBalance(character.id, 'prismas'),
+      moedas: await walletBalance(character.id, 'moedas'),
+    };
+    const inventory = await db.all(`SELECT item_id, quantity FROM inventory
+      WHERE character_id = ? AND quantity > 0 ORDER BY item_id`,
+    [character.id]);
+    const pendingVote = await db.get(`SELECT COUNT(*) AS n FROM rewards
+      WHERE user_id = ? AND status = 'pending'`, [user.id]);
+    return {
+      character_id: character.id,
+      server_time: rewardNowDate().toISOString(),
+      day_key: rewardTodayKey(), timezone: 'America/Sao_Paulo',
+      login, presence, balances, inventory,
+      pending_rewards: Number(pendingVote.n) || 0,
+      vote_reward: {
+        prismas: (config.topidle && config.topidle.rewardPrismas) || 5,
+        item: (config.topidle && config.topidle.rewardItem) || 'isca',
+        item_quantity: (config.topidle && config.topidle.rewardItemQuantity) || 1,
+        catchboll: ledger.TOPIDLE_REWARD_BALL,
+        configured: Boolean(config.topidle && config.topidle.webhookSecret),
+        note: 'Voto TopIdle confirmado: Prismas + Isca + Catchboll '
+          + 'Rara, reclamáveis no jogo. Sem cadastro, nenhum URL é '
+          + 'anunciado; votar nunca é preciso para jogar.',
+      },
+      vip_prisma: {
+        product_id: 'vip_7', duration_days: 7,
+        price_prismas: ledger.VIP_7_PRISMA_PRICE,
+        balance_prismas: balances.prismas,
+        affordable: balances.prismas >= ledger.VIP_7_PRISMA_PRICE,
+        brl_reference: 'R$ 10,00',
+        note: '10 Prismas virtuais ganhos no jogo = VIP 7 dias. '
+          + 'Fundador só R$ 100 no checkout oficial futuro (sem '
+          + 'compra por Prismas, sem dias grátis). Pagamentos '
+          + 'reais desativados.',
+      },
+      payments_enabled: false,
+    };
+  }
+
+  async function handleRewardsStatus(req, url) {
+    const { user } = await authenticate(req);
+    const character = await ownedCharacter(
+      user.id, url.searchParams.get('character_id') || '');
+    return { status: 200, body: await rewardsStatus(user, character) };
+  }
+
+  async function handleLoginClaim(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body || {});
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    const result = await db.transaction(async () => {
+      const state = await loginCalendarState(user.id);
+      if (!state.can_claim_today) {
+        throw new ApiError(409, 'login_already_claimed_today',
+          'Prémio de login de hoje já reclamado. Volta amanhã '
+          + '(America/Sao_Paulo) — falhar dias nunca reseta o ciclo.');
+      }
+      const day = state.next_day;
+      const cycle = state.cycle;
+      const reward = ledger.loginRewardForDay(day);
+      const claimKey = `login:${user.id}:${cycle}:${day}`;
+      const existing = await db.get(
+        'SELECT * FROM reward_claims WHERE claim_key = ?', [claimKey]);
+      if (existing) {
+        return { duplicate: true, claim: existing };
+      }
+      const granted = await grantRewardBundle(
+        user, character, reward, 'login_calendar', claimKey);
+      if (reward.legendary_rank_s) {
+        // Dia 30 (Renan): Lendário rank S server-side, espécie da
+        // rotação do servidor, sem serial Supremo nem supply.
+        const speciesId = ledger.legendarySpeciesFor(cycle, rewardNowDate());
+        const typemonId = security.newId();
+        const nowText = nowIso();
+        await db.run(`INSERT INTO typemon_instances
+          (id, character_id, species_id, nickname, level, xp, shiny,
+           data_json, created_at, updated_at, rank, origin, verified)
+          VALUES (?, ?, ?, NULL, ?, 0, 0, ?, ?, ?, ?, 'login_calendar_30', 1)`,
+        [typemonId, character.id, speciesId, ledger.LEGENDARY_REWARD_LEVEL,
+          JSON.stringify({ reward: 'login_day_30', cycle, rank: 'S' }),
+          nowText, nowText, ledger.LEGENDARY_REWARD_RANK]);
+        granted.legendary = {
+          typemon_id: typemonId, species_id: speciesId,
+          rank: ledger.LEGENDARY_REWARD_RANK,
+          level: ledger.LEGENDARY_REWARD_LEVEL, shiny: false,
+          supreme_serial: null,
+        };
+      }
+      const claimId = security.newId();
+      await db.run(`INSERT INTO reward_claims
+        (id, user_id, character_id, claim_type, claim_key, cycle,
+         day_number, milestone, claim_date, rewards_json, created_at)
+        VALUES (?, ?, ?, 'login', ?, ?, ?, NULL, ?, ?, ?)`,
+      [claimId, user.id, character.id, claimKey, cycle, day,
+        rewardTodayKey(), JSON.stringify(granted), nowIso()]);
+      await audit('user', user.id, 'reward.login_claim', 'character',
+        character.id, { cycle, day, ...granted }, ip);
+      await notify(user.id, character.id, 'login_reward',
+        day === 30
+          ? '🎉 30 dias de login! Lendário rank S + 10 Prismas '
+            + '(dá para VIP 7 dias por Prismas) + Catchboll e moedas.'
+          : `🎁 Login dia ${day}/30: ${ledger.rewardText(reward)}.`,
+        { cycle, day });
+      return { duplicate: false, cycle, day, granted };
+    });
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: {
+        ok: true, duplicate: result.duplicate,
+        cycle: result.cycle, day: result.day, granted: result.granted,
+        ...(await rewardsStatus(user, character)),
+      },
+    };
+  }
+
+  async function handlePresenceClaim(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body || {});
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    const minutes = Number(body.minutes);
+    const milestone = ledger.PRESENCE_MILESTONES
+      .find((m) => m.minutes === minutes);
+    if (!milestone) {
+      throw badRequest('invalid_milestone',
+        'Marco de presença deve ser 15, 30, 60, 120 ou 240 minutos.');
+    }
+    const result = await db.transaction(async () => {
+      const state = await presenceState(user.id);
+      const view = state.milestones.find((m) => m.minutes === minutes);
+      if (view.status === 'claimed') {
+        return { duplicate: true, granted: null };
+      }
+      if (view.status !== 'available') {
+        throw new ApiError(409, 'presence_milestone_locked',
+          `Marco de ${minutes} min ainda não atingido: presença ativa `
+          + `hoje ${state.active_minutes} min (AFK não conta).`);
+      }
+      const claimKey = `presence:${user.id}:${rewardTodayKey()}:${minutes}`;
+      const granted = await grantRewardBundle(
+        user, character, milestone, 'presence_reward', claimKey);
+      await db.run(`INSERT INTO reward_claims
+        (id, user_id, character_id, claim_type, claim_key, cycle,
+         day_number, milestone, claim_date, rewards_json, created_at)
+        VALUES (?, ?, ?, 'presence', ?, 1, NULL, ?, ?, ?, ?)`,
+      [security.newId(), user.id, character.id, claimKey, minutes,
+        rewardTodayKey(), JSON.stringify(granted), nowIso()]);
+      await audit('user', user.id, 'reward.presence_claim', 'character',
+        character.id, { minutes, active_seconds: state.active_seconds,
+          ...granted }, ip);
+      await notify(user.id, character.id, 'presence_reward',
+        `🎁 Presença ativa ${minutes} min: ${ledger.rewardText(milestone)}.`,
+        { minutes });
+      return { duplicate: false, granted };
+    });
+    return {
+      status: result.duplicate ? 200 : 201,
+      body: {
+        ok: true, duplicate: result.duplicate, minutes,
+        granted: result.granted,
+        ...(await rewardsStatus(user, character)),
+      },
+    };
+  }
+
+  /**
+   * VIP 7 dias por 10 Prismas virtuais (Renan 19:54). Débito no
+   * ledger (personagem→tesouraria), renovação acumulativa,
+   * idempotente. Fundador nunca por Prismas; R$ é só referência.
+   */
+  async function handleVipPrismaPurchase(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body || {});
+    if (body.product_id && body.product_id !== 'vip_7') {
+      throw new ApiError(403, 'founder_prisma_forbidden',
+        'Só o VIP 7 dias se compra por Prismas (10). Fundador: só '
+        + 'pagando R$ 100 quando o checkout oficial ativar.');
+    }
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+    if (!idempotencyKey) {
+      throw badRequest('invalid_idempotency_key',
+        'idempotency_key é obrigatória (8–128 caracteres).');
+    }
+    const grantKey = `vip-prisma:${user.id}:${idempotencyKey}`;
+    const existing = await db.get(
+      'SELECT * FROM entitlement_grants WHERE idempotency_key = ?', [grantKey]);
+    if (existing) {
+      return { status: 200, body: { ok: true, duplicate: true,
+        product_id: 'vip_7', paid_prismas: ledger.VIP_7_PRISMA_PRICE,
+        grant: publicGrant(existing),
+        ...(await entitlementSummary(user.id, ip)),
+        ...(await rewardsStatus(user, character)) } };
+    }
+    const result = await db.transaction(async () => {
+      const raced = await db.get(
+        'SELECT * FROM entitlement_grants WHERE idempotency_key = ?', [grantKey]);
+      if (raced) return { duplicateGrant: raced };
+      const applied = await applyWalletDelta(character.id, 'prismas',
+        -ledger.VIP_7_PRISMA_PRICE, 'vip_prisma_purchase',
+        `vip-prisma-wallet:${user.id}:${idempotencyKey}`);
+      const now = rewardNowDate();
+      const nowText = now.toISOString();
+      const current = await db.get(
+        'SELECT * FROM vip_entitlements WHERE user_id = ?', [user.id]);
+      const stillActive = current && current.status === 'active'
+        && Date.parse(current.expires_at) > now.getTime();
+      const baseMs = stillActive ? Date.parse(current.expires_at) : now.getTime();
+      const expiresAt = new Date(baseMs + 7 * 86400 * 1000).toISOString();
+      const metadata = { paid_prismas: ledger.VIP_7_PRISMA_PRICE,
+        brl_reference_cents: 1000, payments_enabled: false };
+      if (current) {
+        await db.run(`UPDATE vip_entitlements SET character_id = ?,
+            product_id = 'vip_7', status = 'active', starts_at = ?,
+            expires_at = ?, source = 'prisma_purchase', external_ref = ?,
+            idempotency_key = ?, metadata_json = ?, updated_at = ?
+          WHERE id = ?`, [character.id,
+          stillActive ? current.starts_at : nowText, expiresAt, grantKey,
+          grantKey, JSON.stringify(metadata), nowText, current.id]);
+      } else {
+        await db.run(`INSERT INTO vip_entitlements
+          (id, user_id, character_id, product_id, status, starts_at,
+           expires_at, source, external_ref, idempotency_key,
+           metadata_json, created_at, updated_at)
+          VALUES (?, ?, ?, 'vip_7', 'active', ?, ?, 'prisma_purchase',
+                  ?, ?, ?, ?, ?)`,
+        [security.newId(), user.id, character.id, nowText, expiresAt,
+          grantKey, grantKey, JSON.stringify(metadata), nowText, nowText]);
+      }
+      const grantId = security.newId();
+      await db.run(`INSERT INTO entitlement_grants
+        (id, user_id, character_id, product_id, source, external_ref,
+         idempotency_key, duration_days, resulting_expires_at,
+         founder_serial, metadata_json, created_at)
+        VALUES (?, ?, ?, 'vip_7', 'prisma_purchase', ?, ?, 7, ?, NULL, ?, ?)`,
+      [grantId, user.id, character.id, grantKey, grantKey, expiresAt,
+        JSON.stringify(metadata), nowText]);
+      await audit('user', user.id, 'entitlement.vip_prisma_purchase',
+        'user', user.id, { paid_prismas: ledger.VIP_7_PRISMA_PRICE,
+          balance_after: applied.balance, expires_at: expiresAt,
+          grant_id: grantId, payments_enabled: false }, ip);
+      await notify(user.id, character.id, 'entitlement_granted',
+        `★ VIP 7 dias comprado por 10 Prismas virtuais até ${expiresAt}.`,
+        { product_id: 'vip_7', paid_prismas: ledger.VIP_7_PRISMA_PRICE });
+      return { expiresAt, balance: applied.balance, renewed: Boolean(stillActive) };
+    });
+    if (result.duplicateGrant) {
+      return { status: 200, body: { ok: true, duplicate: true,
+        product_id: 'vip_7', paid_prismas: ledger.VIP_7_PRISMA_PRICE,
+        grant: publicGrant(result.duplicateGrant),
+        ...(await entitlementSummary(user.id, ip)),
+        ...(await rewardsStatus(user, character)) } };
+    }
+    return { status: 201, body: { ok: true, duplicate: false,
+      product_id: 'vip_7', duration_days: 7,
+      paid_prismas: ledger.VIP_7_PRISMA_PRICE,
+      balance_prismas: result.balance, expires_at: result.expiresAt,
+      renewed: result.renewed, payments_enabled: false,
+      ...(await entitlementSummary(user.id, ip)),
+      ...(await rewardsStatus(user, character)) } };
   }
 
   // ---------- handlers: supremos ----------
@@ -2832,6 +3548,45 @@ function createApp(config) {
     const posX = hasPosition ? Math.max(-2660, Math.min(4340, Math.round(rawX))) : null;
     const posY = hasPosition ? Math.max(-1860, Math.min(1860, Math.round(rawY))) : null;
     const activity = PRESENCE_ACTIVITIES.has(body.activity) ? body.activity : 'explorar';
+    // 0.34.0 presença ATIVA anti-AFK: credita só com interação
+    // declarada, atividade de jogo e intervalo real entre heartbeats
+    // (relógio do servidor; teto por heartbeat e teto diário).
+    const presenceReward = await db.transaction(async () => {
+      const today = rewardTodayKey();
+      const nowMs = rewardNowDate().getTime();
+      const row = await db.get(`SELECT * FROM presence_activity
+        WHERE user_id = ? AND day_key = ?`, [user.id, today]);
+      const lastMs = row && row.last_heartbeat_at
+        ? Date.parse(row.last_heartbeat_at) : null;
+      const elapsed = lastMs === null ? 0 : Math.floor((nowMs - lastMs) / 1000);
+      const interacted = body.interacted === true && status === 'online';
+      let credited = 0;
+      if (interacted && elapsed >= ledger.PRESENCE_HEARTBEAT_MIN_GAP_SECONDS) {
+        credited = Math.min(elapsed,
+          ledger.PRESENCE_HEARTBEAT_MAX_CREDIT_SECONDS);
+      }
+      const cap = ledger.PRESENCE_DAILY_CAP_MINUTES * 60;
+      const activeSeconds = Math.min(cap,
+        (row ? Number(row.active_seconds) || 0 : 0) + credited);
+      const nowText = new Date(nowMs).toISOString();
+      await db.run(`INSERT INTO presence_activity
+        (user_id, character_id, day_key, active_seconds, heartbeat_count,
+         interaction_count, last_heartbeat_at, last_activity, updated_at)
+        VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+        ON CONFLICT (user_id, day_key) DO UPDATE SET
+          character_id = excluded.character_id,
+          active_seconds = excluded.active_seconds,
+          heartbeat_count = presence_activity.heartbeat_count + 1,
+          interaction_count = presence_activity.interaction_count
+            + excluded.interaction_count,
+          last_heartbeat_at = excluded.last_heartbeat_at,
+          last_activity = excluded.last_activity,
+          updated_at = excluded.updated_at`,
+      [user.id, character.id, today, activeSeconds,
+        interacted ? 1 : 0, nowText, activity, nowText]);
+      return { credited_seconds: credited, active_seconds: activeSeconds,
+        day_key: today };
+    });
     (await db.run(`INSERT INTO presence (character_id, user_id, server_id, location, status, pos_x, pos_y, activity, last_seen_at)
       VALUES (?, ?, 'galatico', ?, ?, ?, ?, ?, ?)
       ON CONFLICT (character_id) DO UPDATE SET user_id = excluded.user_id,
@@ -2841,6 +3596,7 @@ function createApp(config) {
     [character.id, user.id, location, status, posX, posY, activity, nowIso()]));
     return { status: 200, body: { ok: true, server_id: 'galatico', location, status,
       position_shared: hasPosition, activity,
+      presence_reward: presenceReward,
       ttl_seconds: limitOf('presenceTtlSeconds', 90) } };
   }
 
@@ -3543,6 +4299,16 @@ function createApp(config) {
           (id, currency, amount, reason, auction_id, listing_id, idempotency_key, created_at)
           VALUES (?, 'prismas', ?, 'market_fee', NULL, ?, ?, ?)`,
         [security.newId(), fee, listing.id, `market:${listing.id}:fee`, nowIso()]));
+        await postLedgerTransaction({
+          kind: 'market_fee', reason: 'market_fee',
+          idempotencyKey: `ledger:market:${listing.id}:fee`,
+          referenceType: 'market_listing', referenceId: listing.id,
+          metadata: { price: listing.price, fee_percent: limitOf('marketFeePercent', 5) },
+          entries: [
+            { account: 'sys:escrow', debit: fee },
+            { account: 'sys:treasury_fees', credit: fee },
+          ],
+        });
       }
       if (listing.asset_type === 'typemon' && listing.typemon_id) {
         const moved = (await db.run(
@@ -4164,6 +4930,10 @@ function createApp(config) {
        ORDER BY created_at DESC LIMIT 1000`, charIds) : [];
     const rewards = await db.all(
       'SELECT * FROM rewards WHERE user_id = ? ORDER BY created_at DESC', [user.id]);
+    const rewardClaims = await db.all(
+      `SELECT claim_type, cycle, day_number, milestone, claim_date,
+         rewards_json, created_at FROM reward_claims
+       WHERE user_id = ? ORDER BY created_at`, [user.id]);
     const notifications = await db.all(
       `SELECT type, message, created_at, read_at FROM notifications
        WHERE user_id = ? ORDER BY created_at DESC LIMIT 500`, [user.id]);
@@ -4219,6 +4989,10 @@ function createApp(config) {
         typemons: typemons.map(publicTypemon),
         inventory, wallet_ledger: wallet,
         rewards: rewards.map(publicReward),
+        reward_claims: rewardClaims.map((row) => ({
+          ...row, rewards: parseJsonSafe(row.rewards_json, {}),
+          rewards_json: undefined,
+        })),
         notifications, chat_messages: chat, entitlement_grants: grants,
         clan_memberships: clanMemberships, clan_messages: clanChat,
         ranked_online: ranked,
@@ -5785,7 +6559,7 @@ function createApp(config) {
           categories: gm.TICKET_CATEGORIES.map((id) => ({
             id, label: gm.TICKET_CATEGORY_LABELS[id],
           })),
-          announcements: await activeAnnouncements(),
+        announcements: await activeAnnouncements(),
         },
       };
     }
@@ -6019,6 +6793,279 @@ function createApp(config) {
 
   // ---------- roteamento ----------
 
+  // ---------- 0.34.0 GM: ledger, reconciliação, relatórios BRL,
+  // reclamações de recompensa e reembolsos/chargeback mock ----------
+  function ledgerTxView(row) {
+    return {
+      id: row.id, kind: row.kind, reason: row.reason,
+      idempotency_key: row.idempotency_key,
+      reference_type: row.reference_type, reference_id: row.reference_id,
+      actor_type: row.actor_type, actor_id: row.actor_id,
+      metadata: parseJsonSafe(row.metadata_json, {}),
+      created_at: row.created_at,
+    };
+  }
+
+  async function handleGmLedger(req, url, ip) {
+    await requireAdmin(req, 'ledger.read', ip);
+    const limit = Math.min(200, Math.max(1,
+      Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const kind = url.searchParams.get('kind');
+    const rows = kind
+      ? await db.all(`SELECT * FROM ledger_transactions WHERE kind = ?
+          ORDER BY created_at DESC, id DESC LIMIT ?`, [kind, limit])
+      : await db.all(`SELECT * FROM ledger_transactions
+          ORDER BY created_at DESC, id DESC LIMIT ?`, [limit]);
+    const reconciliation = await reconcileLedger();
+    return { status: 200, body: {
+      reconciliation,
+      transactions: rows.map(ledgerTxView),
+      payments_enabled: false,
+      note: 'Ledger Prisma em dupla entrada (moeda virtual). '
+        + 'Relatórios BRL usam referência 1 Prisma = R$ 1,00; '
+        + 'nenhum dinheiro real entra ou sai.',
+    } };
+  }
+
+  async function handleGmLedgerReconcile(req, body, ip) {
+    const actor = await requireAdmin(req, 'ledger.reconcile', ip);
+    const reason = requireReasonConfirm(body);
+    const before = await reconcileLedger();
+    const opening = await migrateLedgerOpening(actor.name);
+    const after = await reconcileLedger();
+    await gmAudit(actor, 'gm.ledger_reconcile', 'ledger', 'prismas', {
+      reason,
+      before: { ok: before.ok, divergences: before.divergences.length },
+      after: { ok: after.ok, divergences: after.divergences.length, opening },
+      details: { payments_enabled: false },
+    }, ip);
+    return { status: 200, body: { ok: after.ok, opening,
+      reconciliation: after, payments_enabled: false } };
+  }
+
+  function csvEscape(value) {
+    const text = String(value === null || value === undefined ? '' : value);
+    return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  async function handleGmLedgerExport(req, url, ip) {
+    const actor = await requireAdmin(req, 'ledger.export', ip);
+    const format = (url.searchParams.get('format') || 'json').toLowerCase();
+    if (!['json', 'csv'].includes(format)) {
+      throw badRequest('invalid_format', 'format deve ser json ou csv.');
+    }
+    const rows = await db.all(`SELECT t.id AS transaction_id, t.kind,
+        t.reason, t.idempotency_key, t.reference_type, t.reference_id,
+        t.actor_type, t.actor_id, t.created_at,
+        e.account_key, e.character_id, e.currency, e.debit, e.credit
+      FROM ledger_entries e
+      JOIN ledger_transactions t ON t.id = e.transaction_id
+      ORDER BY t.created_at, t.id, e.account_key
+      LIMIT ?`, [ledger.LEDGER_LIMITS.reportMaxRows]);
+    const enriched = rows.map((row) => ({
+      ...row,
+      debit: Number(row.debit), credit: Number(row.credit),
+      brl_reference_cents: row.currency === 'prismas'
+        ? (Number(row.credit) - Number(row.debit))
+          * ledger.PRISMA_BRL_REFERENCE_CENTS
+        : null,
+    }));
+    await gmAudit(actor, 'gm.ledger_export', 'ledger', 'prismas', {
+      reason: `exportação ${format} (${enriched.length} lançamentos)`,
+      details: { format, rows: enriched.length, payments_enabled: false },
+    }, ip);
+    if (format === 'csv') {
+      const header = ['transaction_id', 'created_at', 'kind', 'reason',
+        'account_key', 'character_id', 'currency', 'debit', 'credit',
+        'brl_reference_cents', 'idempotency_key', 'reference_type',
+        'reference_id', 'actor_type'];
+      const lines = [header.join(';')];
+      for (const row of enriched) {
+        lines.push(header.map((key) => csvEscape(row[key])).join(';'));
+      }
+      return { status: 200, body: `${lines.join('\n')}\n`,
+        content_type: 'text/csv; charset=utf-8' };
+    }
+    return { status: 200, body: {
+      format: 'typemon-ledger-prisma-v1', currency_official: 'BRL',
+      prisma_brl_reference_cents: ledger.PRISMA_BRL_REFERENCE_CENTS,
+      payments_enabled: false,
+      note: 'Referência contabilística apenas; Prismas virtuais sem '
+        + 'resgate em dinheiro. Exportação auditada no painel GM.',
+      reconciliation: await reconcileLedger(),
+      entries: enriched,
+    } };
+  }
+
+  async function handleGmRewardClaims(req, url, ip) {
+    await requireAdmin(req, 'ledger.read', ip);
+    const limit = Math.min(200, Math.max(1,
+      Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const type = url.searchParams.get('type');
+    const rows = type
+      ? await db.all(`SELECT rc.*, u.username, c.name AS character_name
+          FROM reward_claims rc JOIN users u ON u.id = rc.user_id
+          JOIN characters c ON c.id = rc.character_id
+          WHERE rc.claim_type = ? ORDER BY rc.created_at DESC LIMIT ?`,
+        [type, limit])
+      : await db.all(`SELECT rc.*, u.username, c.name AS character_name
+          FROM reward_claims rc JOIN users u ON u.id = rc.user_id
+          JOIN characters c ON c.id = rc.character_id
+          ORDER BY rc.created_at DESC LIMIT ?`, [limit]);
+    return { status: 200, body: { claims: rows.map((row) => ({
+      id: row.id, user_id: row.user_id, username: row.username,
+      character_id: row.character_id, character_name: row.character_name,
+      claim_type: row.claim_type, claim_key: row.claim_key,
+      cycle: row.cycle, day_number: row.day_number,
+      milestone: row.milestone, claim_date: row.claim_date,
+      rewards: parseJsonSafe(row.rewards_json, {}),
+      created_at: row.created_at,
+    })) } };
+  }
+
+  function refundCaseView(row) {
+    return {
+      id: row.id, user_id: row.user_id, character_id: row.character_id,
+      kind: row.kind, amount_prismas: row.amount_prismas,
+      amount_brl_cents: row.amount_brl_cents,
+      amount_brl: entitlements.formatPriceBrl(row.amount_brl_cents),
+      status: row.status, reason: row.reason,
+      created_by: row.created_by, decided_by: row.decided_by,
+      decision_reason: row.decision_reason,
+      ledger_transaction_id: row.ledger_transaction_id,
+      mode: 'virtual_mock', payments_enabled: false,
+      created_at: row.created_at, updated_at: row.updated_at,
+    };
+  }
+
+  async function handleGmRefunds(req, method, seg, body, url, ip) {
+    if (method === 'GET' && seg.length === 4) {
+      await requireAdmin(req, 'ledger.read', ip);
+      const status = url.searchParams.get('status');
+      const rows = status && status !== 'all'
+        ? await db.all(`SELECT * FROM refund_cases WHERE status = ?
+            ORDER BY created_at DESC LIMIT 100`, [status])
+        : await db.all(`SELECT * FROM refund_cases
+            ORDER BY created_at DESC LIMIT 100`);
+      return { status: 200, body: { refunds: rows.map(refundCaseView),
+        payments_enabled: false,
+        note: 'Workflow virtual/mock: nenhum reembolso real é pago; '
+          + 'aprovar só lança Prismas virtuais no ledger.' } };
+    }
+    if (method === 'POST' && seg.length === 4) {
+      const actor = await requireAdmin(req, 'refunds.manage', ip);
+      const reason = requireReasonConfirm(body);
+      const target = await adminTargetUser(body.user_id);
+      const character = await ownedCharacter(target.id, body.character_id || '');
+      if (!['refund', 'chargeback'].includes(body.kind)) {
+        throw badRequest('invalid_kind',
+          "kind deve ser 'refund' ou 'chargeback'.");
+      }
+      const amount = Number(body.amount_prismas);
+      if (!Number.isInteger(amount) || amount <= 0
+        || amount > ledger.LEDGER_LIMITS.refundCaseMaxPrismas) {
+        throw badRequest('invalid_amount',
+          `amount_prismas inteiro 1–${ledger.LEDGER_LIMITS.refundCaseMaxPrismas}.`);
+      }
+      const idempotencyKey = validateIdempotencyKey(body.idempotency_key);
+      if (idempotencyKey) {
+        const existing = await db.get(
+          'SELECT * FROM refund_cases WHERE idempotency_key = ?',
+          [idempotencyKey]);
+        if (existing) {
+          return { status: 200, body: { duplicate: true,
+            refund: refundCaseView(existing), payments_enabled: false } };
+        }
+      }
+      const row = {
+        id: security.newId(), user_id: target.id,
+        character_id: character.id, kind: body.kind,
+        amount_prismas: amount,
+        amount_brl_cents: amount * ledger.PRISMA_BRL_REFERENCE_CENTS,
+        status: 'requested', reason, created_by: actor.name,
+        idempotency_key: idempotencyKey,
+        created_at: nowIso(), updated_at: nowIso(),
+      };
+      await db.transaction(async () => {
+        await db.run(`INSERT INTO refund_cases
+          (id, user_id, character_id, kind, amount_prismas,
+           amount_brl_cents, status, reason, created_by,
+           idempotency_key, metadata_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?)`,
+        [row.id, row.user_id, row.character_id, row.kind,
+          row.amount_prismas, row.amount_brl_cents, reason, actor.name,
+          idempotencyKey,
+          JSON.stringify({ mode: 'virtual_mock', payments_enabled: false }),
+          row.created_at, row.updated_at]);
+        await gmAudit(actor, 'gm.refund_case_create', 'refund_case', row.id, {
+          reason, after: { kind: row.kind, amount_prismas: amount,
+            amount_brl_cents: row.amount_brl_cents, status: 'requested' },
+          details: { user_id: target.id, character_id: character.id,
+            mode: 'virtual_mock', payments_enabled: false },
+        }, ip);
+      });
+      return { status: 201, body: { duplicate: false,
+        refund: refundCaseView(row), payments_enabled: false } };
+    }
+    if (method === 'POST' && seg.length === 6 && seg[5] === 'decide') {
+      const actor = await requireAdmin(req, 'refunds.manage', ip);
+      const reason = requireReasonConfirm(body);
+      if (!['approve', 'reject'].includes(body.decision)) {
+        throw badRequest('invalid_decision',
+          "decision deve ser 'approve' ou 'reject'.");
+      }
+      const result = await db.transaction(async () => {
+        const row = await db.get(
+          'SELECT * FROM refund_cases WHERE id = ?', [seg[4]]);
+        if (!row) throw notFound('Caso de reembolso');
+        if (row.status !== 'requested') {
+          throw new ApiError(409, 'refund_case_closed',
+            `Caso já está ${row.status}; decisão é única.`);
+        }
+        if (body.decision === 'reject') {
+          await db.run(`UPDATE refund_cases SET status = 'rejected',
+              decided_by = ?, decision_reason = ?, updated_at = ?
+            WHERE id = ? AND status = 'requested'`,
+          [actor.name, reason, nowIso(), row.id]);
+          await gmAudit(actor, 'gm.refund_case_reject', 'refund_case',
+            row.id, { reason, before: { status: 'requested' },
+              after: { status: 'rejected' },
+              details: { mode: 'virtual_mock' } }, ip);
+          return db.get('SELECT * FROM refund_cases WHERE id = ?', [row.id]);
+        }
+        // Aprovar = lançamento virtual no ledger (mock): reembolso
+        // credita o personagem (tesouraria→personagem); chargeback
+        // debita (personagem→tesouraria) e falha sem saldo.
+        const applied = await applyWalletDelta(row.character_id, 'prismas',
+          row.kind === 'refund' ? row.amount_prismas : -row.amount_prismas,
+          row.kind === 'refund' ? 'refund_case' : 'chargeback_case',
+          `refund-case:${row.id}`);
+        const tx = await db.get(`SELECT id FROM ledger_transactions
+          WHERE idempotency_key = ?`, [`wallet:${applied.entry.id}`]);
+        await db.run(`UPDATE refund_cases SET status = 'completed',
+            decided_by = ?, decision_reason = ?,
+            ledger_transaction_id = ?, updated_at = ?
+          WHERE id = ? AND status = 'requested'`,
+        [actor.name, reason, tx ? tx.id : null, nowIso(), row.id]);
+        await notify(row.user_id, row.character_id, 'refund_case',
+          row.kind === 'refund'
+            ? `Reembolso virtual aprovado: +${row.amount_prismas} Prismas.`
+            : `Chargeback virtual registado: −${row.amount_prismas} Prismas.`,
+          { refund_case_id: row.id, mode: 'virtual_mock' });
+        await gmAudit(actor, 'gm.refund_case_approve', 'refund_case',
+          row.id, { reason, before: { status: 'requested' },
+            after: { status: 'completed', kind: row.kind,
+              amount_prismas: row.amount_prismas,
+              balance_after: applied.balance },
+            details: { mode: 'virtual_mock', payments_enabled: false } }, ip);
+        return db.get('SELECT * FROM refund_cases WHERE id = ?', [row.id]);
+      });
+      return { status: 200, body: { refund: refundCaseView(result),
+        payments_enabled: false } };
+    }
+    throw notFound('Rota GM');
+  }
+
   async function route(req, url, body, ip) {
     const method = req.method;
     let seg = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -6045,6 +7092,7 @@ function createApp(config) {
           reward: { prismas: (config.topidle && config.topidle.rewardPrismas) || 5,
             item: (config.topidle && config.topidle.rewardItem) || 'isca',
             item_quantity: (config.topidle && config.topidle.rewardItemQuantity) || 1,
+            catchboll: ledger.TOPIDLE_REWARD_BALL,
             virtual_only: true },
           vote_note: 'Votar é bónus com recompensa virtual; nunca é preciso votar para jogar. Sem cadastro, nenhum URL é anunciado.' },
         // 0.27.0 social polish: limites públicos p/ cliente/site honestos.
@@ -6109,6 +7157,21 @@ function createApp(config) {
           audit_hash_chain: true, support_tickets: true,
           announcements: true, payments_enabled: false,
           note: 'Painel GM em /admin exige login admin. Suporte por ticket no jogo; Prismas virtuais.' },
+          // 0.34.0 ledger Prisma + recompensas presença/login/voto.
+        ledger_rewards: { ledger_double_entry: true,
+          login_calendar_days: 30, login_day_30_prismas: 10,
+          login_day_30_legendary_rank: 'S',
+          presence_milestones_minutes: [15, 30, 60, 120, 240],
+          presence_anti_afk: true,
+          vote_catchboll: ledger.TOPIDLE_REWARD_BALL,
+          vip_7_prisma_price: ledger.VIP_7_PRISMA_PRICE,
+          currency_official: 'BRL',
+          prisma_brl_reference_cents: ledger.PRISMA_BRL_REFERENCE_CENTS,
+          payments_enabled: false,
+          note: 'Calendário 30 dias acumulados sem reset: Catchboll e '
+            + 'moedas crescentes; dia 30 = Lendário S + 10 Prismas '
+            + '(= VIP 7 dias por Prismas). Presença ativa anti-AFK. '
+            + 'Fundador só R$ 100 no checkout futuro.' },
         announcements: await activeAnnouncements(),
         // 0.32.0 comunidade online real: clãs/chat/ranked opt-in.
         online_community: { clans: true, clan_chat_moderated: true,
@@ -6133,7 +7196,10 @@ function createApp(config) {
           'comunidade_viva', 'evento_comunitario_semanal', 'objetivo_global',
           'cla_online', 'chat_cla_moderado', 'ranked_online_seguro',
           'painel_gm_rbac', 'auditoria_hash_chain', 'tickets_suporte',
-          'anuncios_in_game', 'moderacao_gm'],
+          'anuncios_in_game', 'moderacao_gm',
+          'ledger_prisma_dupla_entrada', 'calendario_login_30_dias',
+          'presenca_ativa_anti_afk', 'voto_catchboll',
+          'vip_7_por_10_prismas', 'reconciliacao_relatorios_brl'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
@@ -6154,6 +7220,7 @@ function createApp(config) {
         server_id: config.serverId, server_name: config.serverName,
         database: db.kind, payments_enabled: false,
         gm_panel: true, support_tickets: true,
+        ledger_prisma: true, rewards_presence_login: true,
         maintenance: Boolean(config.maintenanceMode),
         min_client_version: '0.21.0',
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -6413,6 +7480,9 @@ function createApp(config) {
       if (seg.length === 3 && seg[2] === 'vip-trial' && method === 'POST') {
         return (await handleVipTrial(req, body, ip));
       }
+      if (seg.length === 3 && seg[2] === 'vip-prisma' && method === 'POST') {
+        return (await handleVipPrismaPurchase(req, body, ip));
+      }
       throw notFound('Rota');
     }
 
@@ -6424,8 +7494,19 @@ function createApp(config) {
       throw notFound('Rota');
     }
 
-    // prêmios do jogador
+    // prêmios do jogador + 0.34.0 recompensas presença/login
     if (seg[1] === 'rewards') {
+      if (seg.length === 3 && seg[2] === 'status' && method === 'GET') {
+        return (await handleRewardsStatus(req, url));
+      }
+      if (seg.length === 4 && seg[2] === 'login' && seg[3] === 'claim'
+        && method === 'POST') {
+        return (await handleLoginClaim(req, body, ip));
+      }
+      if (seg.length === 4 && seg[2] === 'presence' && seg[3] === 'claim'
+        && method === 'POST') {
+        return (await handlePresenceClaim(req, body, ip));
+      }
       if (seg.length === 2 && method === 'GET') {
         const { user } = (await authenticate(req));
         const rewards = (await db.all(
@@ -6723,6 +7804,31 @@ function createApp(config) {
         if (seg[3] === 'admins') {
           return (await handleGmAdmins(req, method, seg, body, ip));
         }
+        if (seg.length === 4 && seg[3] === 'ledger' && method === 'GET') {
+          return (await handleGmLedger(req, url, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'ledger'
+          && seg[4] === 'reconciliation' && method === 'GET') {
+          await requireAdmin(req, 'ledger.read', ip);
+          return { status: 200, body: {
+            reconciliation: await reconcileLedger(),
+            payments_enabled: false } };
+        }
+        if (seg.length === 5 && seg[3] === 'ledger'
+          && seg[4] === 'reconcile' && method === 'POST') {
+          return (await handleGmLedgerReconcile(req, body, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'ledger'
+          && seg[4] === 'export' && method === 'GET') {
+          return (await handleGmLedgerExport(req, url, ip));
+        }
+        if (seg.length === 5 && seg[3] === 'rewards'
+          && seg[4] === 'claims' && method === 'GET') {
+          return (await handleGmRewardClaims(req, url, ip));
+        }
+        if (seg[3] === 'refunds') {
+          return (await handleGmRefunds(req, method, seg, body, url, ip));
+        }
         throw notFound('Rota GM');
       }
       throw notFound('Rota');
@@ -6922,8 +8028,14 @@ function createApp(config) {
     // Exposto para testes/ops forçarem a liquidação de expirados (async).
     settleExpiredAuctions: () => enqueue(() => settleExpiredAuctions(null)),
     expireVipEntitlements: () => enqueue(() => expireVipEntitlements(null)),
+    // Exposto para testes/ops: abertura do ledger (idempotente).
+    migrateLedgerOpening: () => enqueue(() => migrateLedgerOpening('ops')),
+    reconcileLedger: () => enqueue(() => reconcileLedger()),
     async listen() {
       await db.init(); // schema/migração idempotente antes de aceitar tráfego
+      // 0.34.0 abertura do ledger sobre saldos existentes (sem
+      // perder/duplicar; reexecutar é no-op).
+      await migrateLedgerOpening('startup');
       return new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(config.port, config.host, () => resolve(server.address()));

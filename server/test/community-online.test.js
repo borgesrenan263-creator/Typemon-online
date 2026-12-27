@@ -73,7 +73,7 @@ test('0.32 status anuncia clãs/ranked e evento com progresso', async () => {
   const ctx = await startApp();
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
-    assert.equal(st.json.version, '0.33.0');
+    assert.equal(st.json.version, '0.34.0');
     assert.equal(st.json.online_community.clans, true);
     assert.equal(st.json.online_community.clan_chat_moderated, true);
     assert.equal(st.json.online_community.clan_capacity, 30);
@@ -86,7 +86,7 @@ test('0.32 status anuncia clãs/ranked e evento com progresso', async () => {
     assert.equal(st.json.community.remaining, st.json.community.goal);
     assert.match(st.json.community.ends_at, /T00:00:00\.000Z$/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.33.0');
+    assert.equal(health.json.version, '0.34.0');
   } finally { await ctx.close(); }
 });
 

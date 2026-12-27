@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Painel GM / Concierge 0.33.0 — página web servida pelo backend em
+ * Painel GM / Concierge 0.34.0 — página web servida pelo backend em
  * GET /admin (shell sem dados) + /admin/app.js + /admin/styles.css.
  *
  * Segurança: nenhum dado nem segredo no shell; tudo exige login admin
@@ -68,6 +68,7 @@ const HTML = `<!DOCTYPE html>
       <button data-tab="announcements" class="tab" type="button">Anúncios</button>
       <button data-tab="listings" class="tab" type="button">Leilão/Market</button>
       <button data-tab="supremes" class="tab" type="button">Supremos</button>
+      <button data-tab="ledger" class="tab" type="button">Ledger/Recompensas</button>
       <button data-tab="audit" class="tab" type="button">Auditoria</button>
       <button data-tab="admins" class="tab" type="button">Admins</button>
     </nav>
@@ -142,6 +143,35 @@ const HTML = `<!DOCTYPE html>
       <ul id="supreme-results" class="list"></ul>
     </section>
 
+    <section id="tab-ledger" class="tabpage" hidden>
+      <div class="row"><h2>Ledger Prisma + recompensas (0.34.0)</h2>
+        <button id="refresh-ledger" type="button">Atualizar</button>
+        <button id="reconcile-ledger" type="button">Reconciliar (owner/gm)</button>
+        <button id="export-ledger-csv" type="button">Exportar CSV (BRL)</button>
+        <button id="export-ledger-json" type="button">Exportar JSON (BRL)</button></div>
+      <p class="hint">Dupla entrada em moeda VIRTUAL: emissão,
+        recompensas, escrow, tesouraria (taxas 5% + VIP por Prismas)
+        e queima. Referência contabilística 1 Prisma = R$ 1,00;
+        nenhum dinheiro real entra ou sai (payments_disabled).
+        Calendário de login 30 dias (dia 30: Lendário S + 10
+        Prismas = VIP 7 dias), presença ativa anti-AFK e voto com
+        Catchboll são reclamados no jogo e auditáveis abaixo.</p>
+      <div id="ledger-cards" class="cards"></div>
+      <h3>Contas do sistema</h3>
+      <ul id="ledger-accounts" class="list"></ul>
+      <h3>Divergências de reconciliação</h3>
+      <ul id="ledger-divergences" class="list"></ul>
+      <h3>Transações recentes</h3>
+      <ul id="ledger-tx" class="list mono"></ul>
+      <h3>Reclamações de recompensa recentes (login/presença/voto)</h3>
+      <ul id="ledger-claims" class="list"></ul>
+      <h3>Reembolsos/chargeback (workflow virtual/mock)</h3>
+      <p class="hint">Aprovar só lança Prismas virtuais no ledger;
+        nenhum reembolso real é pago. Exige owner/gm, motivo e
+        confirmação.</p>
+      <ul id="ledger-refunds" class="list"></ul>
+    </section>
+
     <section id="tab-audit" class="tabpage" hidden>
       <div class="row"><h2>Auditoria GM (append-only, hash-chain)</h2>
         <button id="verify-audit" type="button">Verificar cadeia</button>
@@ -169,7 +199,7 @@ const HTML = `<!DOCTYPE html>
     </section>
   </div>
 </main>
-<footer><p>Typemon Online 0.33.0 · Painel GM · Moeda oficial: Real brasileiro (R$/BRL) — VIP R$ 10/7d · R$ 30/30d · Fundador R$ 100 (só referência). Prismas são virtuais;
+<footer><p>Typemon Online 0.34.0 · Painel GM · Moeda oficial: Real brasileiro (R$/BRL) — VIP R$ 10/7d · R$ 30/30d · Fundador R$ 100 (só referência). Prismas são virtuais;
   dinheiro real só com regularização fiscal em Portugal, provedor
   oficial, termos e decisão expressa do Renan (0.34/0.35).</p></footer>
 <script src="/admin/app.js"></script>
@@ -275,7 +305,7 @@ document.querySelectorAll('.tab').forEach(function(btn){
     el('tab-'+btn.dataset.tab).hidden=false;showError('');showOk('');
     var loaders={dashboard:loadDashboard,tickets:loadTickets,
       announcements:loadAnnouncements,listings:loadListings,
-      supremes:loadSupremes,audit:loadAudit,admins:loadAdmins};
+      supremes:loadSupremes,audit:loadAudit,admins:loadAdmins,ledger:loadLedger};
     if(loaders[btn.dataset.tab])loaders[btn.dataset.tab]().catch(function(e){showError(e.message);});
   });
 });
@@ -562,6 +592,82 @@ el('admin-create-form').addEventListener('submit',async function(ev){
     showOk('Admin criado.');await loadAdmins();}
   catch(e){showError(e.message);}
 });
+async function loadLedger(){
+  var d=await api('/api/admin/gm/ledger?limit=50');var r=d.reconciliation;
+  el('ledger-cards').innerHTML=
+    stat('Reconciliação',r.ok?'OK ✓':'DIVERGÊNCIAS ⚠')+
+    stat('Transações',r.transactions)+stat('Lançamentos',r.entries)+
+    stat('Débitos = Créditos',r.total_debits+' = '+r.total_credits)+
+    stat('Escrow (ledger/ativo)',r.escrow.ledger_balance+' / '+r.escrow.active_escrow)+
+    stat('Tesouraria (Prismas)',r.treasury.ledger_balance)+
+    stat('Tesouraria (ref. BRL)','R$ '+(r.treasury.brl_reference_cents/100).toFixed(2).replace('.',','))+
+    stat('Pagamentos reais','desligados');
+  el('ledger-accounts').innerHTML=r.accounts.map(function(a){
+    return '<li><strong>'+esc(a.account)+'</strong> · '+esc(a.name)+
+      ' · '+esc(a.balance)+' '+esc(a.currency)+
+      (a.brl_reference_cents!=null?' · ref. R$ '+(a.brl_reference_cents/100).toFixed(2).replace('.',','):'')+'</li>';}).join('');
+  el('ledger-divergences').innerHTML=r.divergences.length?r.divergences.map(function(x){
+    return '<li>⚠ '+esc(JSON.stringify(x))+'</li>';}).join('')
+    :'<li>Sem divergências: soma do ledger = saldos, escrow e taxas fecham. ✓</li>';
+  el('ledger-tx').innerHTML=d.transactions.length?d.transactions.map(function(tx){
+    return '<li>'+esc(tx.created_at)+' · '+esc(tx.kind)+' · '+esc(tx.reason)+
+      ' · '+(tx.idempotency_key?esc(tx.idempotency_key):'')+'</li>';}).join('')
+    :'<li>Sem transações ainda.</li>';
+  var claims=await api('/api/admin/gm/rewards/claims?limit=50');
+  el('ledger-claims').innerHTML=claims.claims.length?claims.claims.map(function(c){
+    return '<li>'+esc(c.created_at)+' · '+esc(c.claim_type)+
+      (c.day_number?' dia '+esc(c.day_number)+'/30 ciclo '+esc(c.cycle):'')+
+      (c.milestone?' marco '+esc(c.milestone)+' min':'')+
+      ' · '+esc(c.character_name)+' (@'+esc(c.username)+') · '+
+      esc(JSON.stringify(c.rewards))+'</li>';}).join('')
+    :'<li>Sem reclamações de recompensa ainda.</li>';
+  var refunds=await api('/api/admin/gm/refunds?status=all');
+  el('ledger-refunds').innerHTML=refunds.refunds.length?refunds.refunds.map(function(f){
+    return '<li><strong>'+esc(f.kind)+'</strong> · '+esc(f.amount_prismas)+
+      ' Prismas ('+esc(f.amount_brl)+' ref.) · '+esc(f.status)+
+      ' · '+esc(f.reason)+
+      (f.status==='requested'?'<div class="actions">'+
+        '<button data-refund-approve="'+esc(f.id)+'">Aprovar (mock)</button>'+
+        '<button data-refund-reject="'+esc(f.id)+'">Rejeitar</button></div>':'')+
+      '</li>';}).join('')
+    :'<li>Sem casos de reembolso/chargeback.</li>';
+  document.querySelectorAll('[data-refund-approve],[data-refund-reject]').forEach(function(b){
+    b.addEventListener('click',async function(){
+      var approve=b.hasAttribute('data-refund-approve');
+      var id=approve?b.dataset.refundApprove:b.dataset.refundReject;
+      var reason=reasonAndConfirm(approve?'Aprovar reembolso mock':'Rejeitar caso');
+      if(!reason)return;
+      try{await api('/api/admin/gm/refunds/'+id+'/decide',{method:'POST',
+        body:{decision:approve?'approve':'reject',reason:reason,confirm:true}});
+        showOk('Caso decidido (virtual/mock).');await loadLedger();}
+      catch(e){showError(e.message);}});});
+}
+el('refresh-ledger').addEventListener('click',function(){
+  loadLedger().catch(function(e){showError(e.message);});});
+el('reconcile-ledger').addEventListener('click',async function(){
+  var reason=reasonAndConfirm('Reconciliar ledger (abertura de diferenças)');
+  if(!reason)return;
+  try{var d=await api('/api/admin/gm/ledger/reconcile',{method:'POST',
+    body:{reason:reason,confirm:true}});
+    showOk(d.ok?'Reconciliação OK ✓':'Divergências restantes — ver lista.');
+    await loadLedger();}
+  catch(e){showError(e.message);}});
+async function exportLedger(format){
+  var res=await fetch('/api/admin/gm/ledger/export?format='+format,
+    {headers:{'Authorization':'Bearer '+token}});
+  if(!res.ok){var d={};try{d=await res.json();}catch(e){}
+    throw new Error((d.error&&d.error.message)||('Erro '+res.status));}
+  var blob=await res.blob();var a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='typemon-ledger-prisma.'+(format==='csv'?'csv':'json');
+  a.click();URL.revokeObjectURL(a.href);
+  showOk('Relatório BRL exportado (auditado).');
+}
+el('export-ledger-csv').addEventListener('click',function(){
+  exportLedger('csv').catch(function(e){showError(e.message);});});
+el('export-ledger-json').addEventListener('click',function(){
+  exportLedger('json').catch(function(e){showError(e.message);});});
+
 loadMe();
 `;
 

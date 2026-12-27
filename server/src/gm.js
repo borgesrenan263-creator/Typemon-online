@@ -41,6 +41,11 @@ const PERMISSIONS = Object.freeze({
   'audit.read': ['owner', 'gm', 'leitura'],
   'admins.manage': ['owner'],
   'metrics.read': ['owner', 'gm', 'leitura'],
+  // 0.34.0 ledger/recompensas: leitura ampla, escrita só owner/gm.
+  'ledger.read': ['owner', 'gm', 'moderador', 'suporte', 'leitura'],
+  'ledger.reconcile': ['owner', 'gm'],
+  'ledger.export': ['owner', 'gm', 'leitura'],
+  'refunds.manage': ['owner', 'gm'],
 });
 
 function permissionsFor(role) {

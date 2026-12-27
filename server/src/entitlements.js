@@ -62,6 +62,13 @@ const VIP_TRIAL = Object.freeze({
 });
 const FOUNDER_TRIAL_DAYS = 0;
 
+// Regra Renan 2026-12-27 19:54 WET: VIP 7 dias também se compra
+// dentro do jogo por 10 Prismas VIRTUAIS ganhos a jogar (o prémio do
+// dia 30 do calendário de login é exatamente 10 Prismas). Os pacotes
+// R$ continuam referência de checkout futuro desligado; Fundador NÃO
+// se compra por Prismas — só pagando R$ 100 no checkout oficial.
+const VIP_7_PRISMA_PRICE = 10;
+
 // Origens de concessão aceites hoje. 'future_provider' existe no schema
 // para o futuro, mas é recusado nas rotas enquanto pagamentos estiverem
 // desativados.
@@ -86,6 +93,10 @@ function publicCatalog() {
     vip_trial: { ...VIP_TRIAL, price_brl: 'R$ 0,00 (teste 1 dia, 1x por conta)',
       payments_enabled: PAYMENTS_ENABLED, purchasable: false },
     founder_trial_days: FOUNDER_TRIAL_DAYS,
+    vip_7_prisma_price: VIP_7_PRISMA_PRICE,
+    vip_prisma_note: 'VIP 7 dias por 10 Prismas virtuais ganhos no jogo '
+      + '(calendário de login dia 30 dá 10). Fundador só R$ 100 no '
+      + 'checkout oficial futuro; compra real continua desativada.',
     products: PRODUCTS.map((p) => ({
       trial_days: p.kind === 'founder' ? FOUNDER_TRIAL_DAYS : null,
       ...p,
@@ -105,4 +116,6 @@ module.exports = {
   publicCatalog,
   VIP_TRIAL,
   FOUNDER_TRIAL_DAYS,
+  VIP_7_PRISMA_PRICE,
+  formatPriceBrl,
 };

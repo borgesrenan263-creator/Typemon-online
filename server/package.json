@@ -1,5 +1,5 @@
 {
-  "description": "Backend Typemon Online 0.33.0 — contas Galático, economia virtual, clãs/ranked e painel GM/concierge seguro (RBAC/auditoria/tickets); moeda oficial BRL/R$ referência, pagamentos reais desativados.",
+  "description": "Backend Typemon Online 0.34.0 — contas Galático, ledger Prisma em dupla entrada, recompensas presença/login/voto, painel GM/concierge seguro; moeda oficial BRL/R$ referência, pagamentos reais desativados.",
   "engines": {
     "node": "24.x"
   },
@@ -10,7 +10,7 @@
     "test": "node --test"
   },
   "type": "commonjs",
-  "version": "0.33.0",
+  "version": "0.34.0",
   "dependencies": {
     "pg": "^8.23.1"
   }

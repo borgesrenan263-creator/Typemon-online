@@ -364,7 +364,7 @@ CREATE TABLE IF NOT EXISTS vip_entitlements (
   starts_at       TEXT NOT NULL,
   expires_at      TEXT NOT NULL,
   source          TEXT NOT NULL DEFAULT 'admin'
-                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')),
   external_ref    TEXT,
   idempotency_key TEXT,
   metadata_json   TEXT NOT NULL DEFAULT '{}',
@@ -388,7 +388,7 @@ CREATE TABLE IF NOT EXISTS founder_entitlements (
   starts_at       TEXT NOT NULL,
   expires_at      TEXT,
   source          TEXT NOT NULL DEFAULT 'admin'
-                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')),
   external_ref    TEXT,
   idempotency_key TEXT,
   metadata_json   TEXT NOT NULL DEFAULT '{}',
@@ -406,7 +406,7 @@ CREATE TABLE IF NOT EXISTS entitlement_grants (
   product_id           TEXT NOT NULL
                        CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')),
   source               TEXT NOT NULL DEFAULT 'admin'
-                       CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+                       CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')),
   external_ref         TEXT,
   idempotency_key      TEXT NOT NULL UNIQUE,
   duration_days        INTEGER CHECK (duration_days IS NULL OR duration_days > 0),
@@ -767,6 +767,109 @@ CREATE TABLE IF NOT EXISTS gm_supreme_state (
   updated_at  TEXT NOT NULL
 );
 
+-- ===== 0.34.0: Ledger Prisma (dupla entrada) + recompensas
+-- presença/login/voto. Dinheiro real DESLIGADO: Prismas virtuais;
+-- BRL é só referência contabilística (1 Prisma = R$ 1,00). =====
+-- Contas: sistema (sys:issuance/rewards/escrow/treasury_fees/burn) e
+-- carteira por personagem (char:<id>), por moeda.
+CREATE TABLE IF NOT EXISTS ledger_accounts (
+  account_key  TEXT NOT NULL,
+  currency     TEXT NOT NULL DEFAULT 'prismas',
+  kind         TEXT NOT NULL,
+  character_id TEXT REFERENCES characters (id) ON DELETE CASCADE,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (account_key, currency)
+);
+-- Ordem/transação: débitos = créditos por moeda (validado no app).
+-- idempotency_key única global: repetir nunca duplica o movimento.
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+  id              TEXT PRIMARY KEY,
+  kind            TEXT NOT NULL,
+  reason          TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT UNIQUE,
+  reference_type  TEXT,
+  reference_id    TEXT,
+  actor_type      TEXT NOT NULL DEFAULT 'system',
+  actor_id        TEXT,
+  metadata_json   TEXT NOT NULL DEFAULT '{}',
+  created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_tx_created ON ledger_transactions (created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_tx_kind ON ledger_transactions (kind, created_at);
+CREATE TABLE IF NOT EXISTS ledger_entries (
+  id             TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL REFERENCES ledger_transactions (id) ON DELETE CASCADE,
+  account_key    TEXT NOT NULL,
+  character_id   TEXT REFERENCES characters (id) ON DELETE CASCADE,
+  currency       TEXT NOT NULL DEFAULT 'prismas',
+  debit          INTEGER NOT NULL DEFAULT 0 CHECK (debit >= 0),
+  credit         INTEGER NOT NULL DEFAULT 0 CHECK (credit >= 0),
+  created_at     TEXT NOT NULL,
+  CHECK ((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_entries_account
+  ON ledger_entries (account_key, currency, created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_entries_tx ON ledger_entries (transaction_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_entries_character
+  ON ledger_entries (character_id, currency);
+
+-- Reclamações de recompensa (login 30 dias / presença / voto):
+-- claim_key única = idempotência por conta/ciclo/dia ou marco/dia.
+CREATE TABLE IF NOT EXISTS reward_claims (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id  TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  claim_type    TEXT NOT NULL CHECK (claim_type IN ('login', 'presence', 'vote')),
+  claim_key     TEXT NOT NULL UNIQUE,
+  cycle         INTEGER NOT NULL DEFAULT 1,
+  day_number    INTEGER,
+  milestone     INTEGER,
+  claim_date    TEXT NOT NULL,
+  rewards_json  TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reward_claims_user
+  ON reward_claims (user_id, claim_type, created_at);
+
+-- Presença ATIVA por dia (anti-AFK): segundos creditados só com
+-- heartbeat + interação, relógio do servidor, teto diário no app.
+CREATE TABLE IF NOT EXISTS presence_activity (
+  user_id           TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id      TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  day_key           TEXT NOT NULL,
+  active_seconds    INTEGER NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+  heartbeat_count   INTEGER NOT NULL DEFAULT 0,
+  interaction_count INTEGER NOT NULL DEFAULT 0,
+  last_heartbeat_at TEXT,
+  last_activity     TEXT NOT NULL DEFAULT '',
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (user_id, day_key)
+);
+
+-- Workflow reembolso/chargeback em modo VIRTUAL/mock (sem dinheiro
+-- real): caso -> decisão GM (motivo+confirmação) -> lançamento no
+-- ledger. amount_brl_cents é referência (Prismas x R$ 1,00).
+CREATE TABLE IF NOT EXISTS refund_cases (
+  id               TEXT PRIMARY KEY,
+  user_id          TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id     TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  kind             TEXT NOT NULL CHECK (kind IN ('refund', 'chargeback')),
+  amount_prismas   INTEGER NOT NULL CHECK (amount_prismas > 0),
+  amount_brl_cents INTEGER NOT NULL CHECK (amount_brl_cents > 0),
+  status           TEXT NOT NULL DEFAULT 'requested'
+                   CHECK (status IN ('requested', 'approved', 'rejected', 'completed')),
+  reason           TEXT NOT NULL DEFAULT '',
+  created_by       TEXT NOT NULL DEFAULT 'gm',
+  decided_by       TEXT,
+  decision_reason  TEXT NOT NULL DEFAULT '',
+  ledger_transaction_id TEXT REFERENCES ledger_transactions (id),
+  idempotency_key  TEXT UNIQUE,
+  metadata_json    TEXT NOT NULL DEFAULT '{}',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refund_cases_status ON refund_cases (status, created_at);
+
 CREATE TABLE IF NOT EXISTS local_imports (
   character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
   user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -891,13 +994,14 @@ class SqliteDb {
     addCol('presence', 'activity', "activity TEXT NOT NULL DEFAULT 'explorar'");
     // 0.33.0 GM: quem resolveu a flag (aditivo).
     addCol('flags', 'resolved_by', 'resolved_by TEXT');
-    // 0.33.0 VIP teste 1 dia: alargar CHECK product_id (rebuild idempotente
-    // só quando a tabela antiga ainda não conhece 'vip_trial_1').
+    // 0.33.0 VIP teste 1 dia + 0.34.0 VIP por Prismas: alargar CHECKs
+    // (rebuild idempotente só quando a tabela antiga ainda não conhece
+    // 'prisma_purchase'; preserva todas as linhas).
     const rebuildForTrial = (table, createSql, columns) => {
       const row = this.raw.prepare(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
       ).get(table);
-      if (!row || String(row.sql).includes('vip_trial_1')) return;
+      if (!row || String(row.sql).includes('prisma_purchase')) return;
       this.raw.exec('PRAGMA foreign_keys = OFF;');
       try {
         this.raw.exec('BEGIN IMMEDIATE;');
@@ -921,7 +1025,7 @@ class SqliteDb {
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'revoked')),
       starts_at TEXT NOT NULL, expires_at TEXT NOT NULL,
       source TEXT NOT NULL DEFAULT 'admin'
-        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')),
       external_ref TEXT, idempotency_key TEXT,
       metadata_json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
@@ -935,7 +1039,7 @@ class SqliteDb {
       product_id TEXT NOT NULL
         CHECK (product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')),
       source TEXT NOT NULL DEFAULT 'admin'
-        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+        CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')),
       external_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE,
       duration_days INTEGER CHECK (duration_days IS NULL OR duration_days > 0),
       resulting_expires_at TEXT,
@@ -1032,23 +1136,32 @@ class PostgresDb {
         await this.pool.query('ALTER TABLE presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION');
         await this.pool.query("ALTER TABLE presence ADD COLUMN IF NOT EXISTS activity TEXT NOT NULL DEFAULT 'explorar'");
         await this.pool.query('ALTER TABLE flags ADD COLUMN IF NOT EXISTS resolved_by TEXT');
-        // 0.33.0 VIP teste 1 dia: alargar CHECK product_id no Postgres
-        // (idempotente: só troca se ainda não conhecer 'vip_trial_1').
-        for (const [table, check] of [
-          ['vip_entitlements', "product_id IN ('vip_7', 'vip_30', 'vip_trial_1')"],
-          ['entitlement_grants', "product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')"],
+        // 0.33.0 VIP teste + 0.34.0 VIP por Prismas: alargar CHECKs no
+        // Postgres (idempotente: só troca se não conhecer 'prisma_purchase').
+        for (const [table, checks] of [
+          ['vip_entitlements', [
+            "product_id IN ('vip_7', 'vip_30', 'vip_trial_1')",
+            "source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')",
+          ]],
+          ['entitlement_grants', [
+            "product_id IN ('vip_7', 'vip_30', 'vip_trial_1', 'founder_pack')",
+            "source IN ('test_code', 'admin', 'reward', 'future_provider', 'prisma_purchase')",
+          ]],
         ]) {
           const existing = await this.pool.query(
             `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
              WHERE conrelid = $1::regclass AND contype = 'c'
-               AND pg_get_constraintdef(oid) LIKE '%product_id%'`, [table]);
-          if (existing.rows.some((r) => String(r.def).includes('vip_trial_1'))) continue;
+               AND (pg_get_constraintdef(oid) LIKE '%product_id%'
+                 OR pg_get_constraintdef(oid) LIKE '%source%')`, [table]);
+          if (existing.rows.some((r) => String(r.def).includes('prisma_purchase'))) continue;
           for (const row of existing.rows) {
             await this.pool.query(
               `ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS "${row.conname}"`);
           }
-          await this.pool.query(
-            `ALTER TABLE ${table} ADD CONSTRAINT ${table}_product_id_trial_check CHECK (${check})`);
+          for (const [i, check] of checks.entries()) {
+            await this.pool.query(
+              `ALTER TABLE ${table} ADD CONSTRAINT ${table}_check_034_${i} CHECK (${check})`);
+          }
         }
         await this.pool.query(
           "UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''",
