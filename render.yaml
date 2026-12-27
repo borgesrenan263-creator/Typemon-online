@@ -1,4 +1,4 @@
-# Blueprint do Render — Typemon Online 0.31.0 (beta público vivo + comunidade) (backend + página oficial)
+# Blueprint do Render — Typemon Online 0.32.0 (comunidade online real + lançamento) (backend + página oficial)
 # Guia completo em português: docs/lancamento-online-0.24.md
 #
 # Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
@@ -38,6 +38,13 @@
 # Branch=main/Root=server ou Manual Deploy; confirmar /health ->
 # 0.31.0 e /api/status -> community.event_id + objetivo global.
 # Guia: docs/beta-publico-vivo-0.31.md
+# 0.32.0: às 19:21 WET o live ainda era 0.30.0 após o push 0.31.0
+# 8d37d7c; às 19:33 já era 0.31.0 (uptime 746 s, redeploy ~19:21,
+# /api/community 200). Confirmar painel
+# Auto-Deploy=Yes/Branch=main/Root=server ou Manual Deploy; confirmar
+# /health -> 0.32.0, /api/community 200 e /api/status ->
+# community + online_community (clãs/ranked opt-in).
+# Guia: docs/comunidade-online-0.32.md
 services:
   - type: web
     name: typemon-online-server

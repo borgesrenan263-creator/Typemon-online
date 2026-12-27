@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.31.0';
+const VERSION = '0.32.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -3934,6 +3934,21 @@ function createApp(config) {
     const grants = await db.all(
       `SELECT product_id, source, resulting_expires_at, founder_serial, created_at
        FROM entitlement_grants WHERE user_id = ? ORDER BY created_at`, [user.id]);
+    // 0.32.0 comunidade online: clã, chat de clã e ranked do próprio.
+    const clanMemberships = charIds.length ? await db.all(
+      `SELECT m.character_id, m.role, m.joined_at, c.name AS clan_name,
+         c.emblem AS clan_emblem
+       FROM clan_members m JOIN clans c ON c.id = m.clan_id
+       WHERE m.character_id IN (${placeholders})`, charIds) : [];
+    const clanChat = await db.all(
+      `SELECT body, status, created_at FROM clan_messages
+       WHERE user_id = ? ORDER BY created_at DESC LIMIT 500`, [user.id]);
+    const ranked = charIds.length ? await db.all(
+      `SELECT r.character_id, r.rating, r.wins, r.losses,
+         COALESCE(v.visible, 0) AS leaderboard_visible
+       FROM pvp_ratings r
+       LEFT JOIN ranked_visibility v ON v.character_id = r.character_id
+       WHERE r.character_id IN (${placeholders})`, charIds) : [];
     await audit('user', user.id, 'privacy.data_export', 'user', user.id, {}, ip);
     return {
       status: 200,
@@ -3948,6 +3963,8 @@ function createApp(config) {
         inventory, wallet_ledger: wallet,
         rewards: rewards.map(publicReward),
         notifications, chat_messages: chat, entitlement_grants: grants,
+        clan_memberships: clanMemberships, clan_messages: clanChat,
+        ranked_online: ranked,
       },
     };
   }
@@ -3976,7 +3993,17 @@ function createApp(config) {
     }
     const suffix = crypto.randomBytes(6).toString('hex');
     const anonHash = await security.hashPassword(crypto.randomBytes(32).toString('hex'));
+    const ownCharacters = await db.all(
+      'SELECT id FROM characters WHERE user_id = ?', [user.id]);
     await db.transaction(async () => {
+      // 0.32.0: sair dos clãs (liderança transfere/dissolve), apagar
+      // chat de clã e visibilidade ranked antes de anonimizar.
+      for (const own of ownCharacters) {
+        const membership = await membershipOf(own.id);
+        if (membership) await removeClanMembership(membership, ip);
+      }
+      await db.run('DELETE FROM clan_messages WHERE user_id = ?', [user.id]);
+      await db.run('DELETE FROM ranked_visibility WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM sessions WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM presence WHERE user_id = ?', [user.id]);
       await db.run('DELETE FROM chat_reports WHERE reporter_user_id = ?', [user.id]);
@@ -4039,13 +4066,544 @@ function createApp(config) {
         yourAmount = mine ? Number(mine.amount) || 0 : 0;
       }
     } catch { /* tabela nova em deploy antigo: total honesto a zero */ }
+    const nowDate = new Date();
+    const monday = new Date(Date.UTC(nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate() - ((nowDate.getUTCDay() + 6) % 7) + 7));
     return { event_id: event.id, event_name: event.name, metric: event.metric,
       unit: event.unit, week_key: weekKey, personal_goal: event.personal_goal,
       goal: event.goal, cap_per_character: event.cap, total, contributors,
       your_amount: yourAmount, goal_reached: total >= event.goal,
+      progress_pct: Math.min(100, Math.round(100 * total / Math.max(event.goal, 1))),
+      remaining: Math.max(event.goal - total, 0),
+      ends_at: monday.toISOString(),
       next_event_id: next.id, next_event_name: next.name,
       no_fomo: true, idempotent: true,
       note: 'Objetivo global real: soma das contribuições enviadas por personagens reais esta semana (teto por personagem, reenvio não duplica). Sem jogadores fictícios nem dinheiro real.' };
+  }
+
+
+  // 0.32.0 Comunidade Online Real: clãs de jogadores reais + ranked
+  // online seguro. Um clã por personagem, capacidade limitada, entrada
+  // aberta/fechada pelo líder, chat de clã com a mesma moderação do
+  // chat global (links fora, palavrões mascarados, mute/rate limit) e
+  // pontos semanais derivados das contribuições comunitárias reais dos
+  // membros (sem farm novo). Ranked: leaderboard só com opt-in, rating
+  // do PvP autoritativo existente (sem Prismas, anti-farm por par).
+  // Nenhum jogador/clã fictício: listas vazias dizem isso.
+  const CLAN_EMBLEMS = new Set(['◆', '✦', '♛', '༄', '❀', 'ϟ', '☾', '⬢']);
+  const CLAN_COLORS = new Set(['prisma', 'dourado', 'verdante', 'igneo', 'violeta']);
+  const CLAN_CAPACITY = 30;
+  // Espelha TypemonSeason.RANKED_TIERS (cliente) — mesmos ids/limiares.
+  const RANKED_TIERS = [
+    { id: 'bronze', name: 'Bronze', icon: '●', min: 0 },
+    { id: 'prata', name: 'Prata', icon: '◐', min: 1050 },
+    { id: 'ouro', name: 'Ouro', icon: '◆', min: 1150 },
+    { id: 'platina', name: 'Platina', icon: '⬢', min: 1280 },
+    { id: 'diamante', name: 'Diamante', icon: '✦', min: 1420 },
+    { id: 'prisma', name: 'Prisma', icon: '♛', min: 1580 },
+  ];
+
+  function rankedTier(rating) {
+    let current = RANKED_TIERS[0];
+    for (const tier of RANKED_TIERS) if (rating >= tier.min) current = tier;
+    return current;
+  }
+
+  function validateClanText(raw, { min = 0, max, label }) {
+    const text = String(raw === undefined || raw === null ? '' : raw)
+      .replace(/\s+/g, ' ').trim();
+    if (text.length < min || text.length > max) {
+      throw badRequest('invalid_clan_text',
+        `${label} deve ter ${min}–${max} caracteres.`);
+    }
+    if (/(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|gg|xyz|top)\b)/i.test(text)) {
+      throw new ApiError(422, 'links_not_allowed', `Links não são permitidos em ${label}.`);
+    }
+    for (const word of CHAT_BANNED) {
+      if (new RegExp(`\\b${word}\\b`, 'i').test(text)) {
+        throw new ApiError(422, 'clan_text_blocked',
+          `${label} tem uma palavra bloqueada pela moderação.`);
+      }
+    }
+    return text;
+  }
+
+  function clanFields(body, { partial = false } = {}) {
+    const out = {};
+    if (!partial || body.name !== undefined) {
+      out.name = validateClanText(body.name, { min: 3, max: 28, label: 'Nome do clã' });
+      if (!/^[\p{L}\p{N} _.-]+$/u.test(out.name)) {
+        throw badRequest('invalid_clan_name',
+          'Nome do clã: letras, números, espaços, _ . - apenas.');
+      }
+      out.name_key = out.name.toLowerCase();
+    }
+    if (!partial || body.emblem !== undefined) {
+      out.emblem = CLAN_EMBLEMS.has(body.emblem) ? body.emblem : '◆';
+    }
+    if (!partial || body.color !== undefined) {
+      out.color = CLAN_COLORS.has(body.color) ? body.color : 'prisma';
+    }
+    if (!partial || body.motto !== undefined) {
+      out.motto = validateClanText(body.motto, { min: 0, max: 60, label: 'Lema do clã' });
+    }
+    if (!partial || body.open_join !== undefined) {
+      out.open_join = body.open_join === false ? 0 : 1;
+    }
+    return out;
+  }
+
+  async function clanRowWithStats(clanId) {
+    const { weekKey } = isoWeek();
+    return (await db.get(`SELECT c.*, lc.name AS leader_character_name,
+        COUNT(m.character_id) AS member_count,
+        COALESCE(SUM(cc.amount), 0) AS weekly_points
+      FROM clans c
+      LEFT JOIN characters lc ON lc.id = c.leader_character_id
+      LEFT JOIN clan_members m ON m.clan_id = c.id
+      LEFT JOIN community_contributions cc
+        ON cc.character_id = m.character_id AND cc.week_key = ?
+      WHERE c.id = ? GROUP BY c.id, lc.name`, [weekKey, clanId])) || null;
+  }
+
+  function publicClan(row, membership) {
+    if (!row) return null;
+    return {
+      id: row.id, name: row.name, emblem: row.emblem, color: row.color,
+      motto: row.motto || '',
+      leader_character_id: row.leader_character_id,
+      leader_character_name: row.leader_character_name || null,
+      open_join: Number(row.open_join) === 1,
+      member_count: Number(row.member_count) || 0,
+      capacity: CLAN_CAPACITY,
+      weekly_points: Number(row.weekly_points) || 0,
+      week_key: isoWeek().weekKey,
+      is_member: Boolean(membership && membership.clan_id === row.id),
+      my_role: membership && membership.clan_id === row.id
+        ? membership.role : null,
+      created_at: row.created_at,
+    };
+  }
+
+  async function membershipOf(characterId) {
+    return (await db.get('SELECT * FROM clan_members WHERE character_id = ?',
+      [characterId])) || null;
+  }
+
+  async function clanMembers(clanId) {
+    const { weekKey } = isoWeek();
+    const rows = await db.all(`SELECT m.character_id, m.role, m.joined_at,
+        c.name AS character_name, u.username,
+        COALESCE(cc.amount, 0) AS weekly_points
+      FROM clan_members m
+      JOIN characters c ON c.id = m.character_id
+      JOIN users u ON u.id = m.user_id
+      LEFT JOIN community_contributions cc
+        ON cc.character_id = m.character_id AND cc.week_key = ?
+      WHERE m.clan_id = ?
+      ORDER BY CASE m.role WHEN 'leader' THEN 0 ELSE 1 END, m.joined_at ASC`,
+    [weekKey, clanId]);
+    return rows.map((r) => ({
+      character_id: r.character_id, character_name: r.character_name,
+      username: r.username, role: r.role, joined_at: r.joined_at,
+      weekly_points: Number(r.weekly_points) || 0,
+    }));
+  }
+
+  async function clanDetail(clanId, membership) {
+    const row = await clanRowWithStats(clanId);
+    if (!row) return null;
+    return { ...publicClan(row, membership),
+      members: await clanMembers(clanId) };
+  }
+
+  async function handleListClans(req, url) {
+    const { user } = await authenticate(req);
+    let membership = null;
+    const cid = url.searchParams.get('character_id') || '';
+    if (cid) {
+      const character = await ownedCharacter(user.id, cid);
+      membership = await membershipOf(character.id);
+    }
+    const { weekKey } = isoWeek();
+    const rows = await db.all(`SELECT c.*, lc.name AS leader_character_name,
+        COUNT(m.character_id) AS member_count,
+        COALESCE(SUM(cc.amount), 0) AS weekly_points
+      FROM clans c
+      LEFT JOIN characters lc ON lc.id = c.leader_character_id
+      LEFT JOIN clan_members m ON m.clan_id = c.id
+      LEFT JOIN community_contributions cc
+        ON cc.character_id = m.character_id AND cc.week_key = ?
+      GROUP BY c.id, lc.name
+      ORDER BY weekly_points DESC, member_count DESC, c.created_at ASC
+      LIMIT 50`, [weekKey]);
+    return { status: 200, body: {
+      clans: rows.map((r) => publicClan(r, membership)),
+      my_clan: membership
+        ? await clanDetail(membership.clan_id, membership) : null,
+      capacity: CLAN_CAPACITY, week_key: weekKey,
+      note: 'Clãs reais de jogadores do Galático; pontos da semana vêm das contribuições comunitárias dos membros. Sem clãs fictícios.',
+    } };
+  }
+
+  async function handleMyClan(req, url) {
+    const { user } = await authenticate(req);
+    const character = await ownedCharacter(user.id,
+      url.searchParams.get('character_id') || '');
+    const membership = await membershipOf(character.id);
+    return { status: 200, body: {
+      clan: membership
+        ? await clanDetail(membership.clan_id, membership) : null,
+    } };
+  }
+
+  async function handleCreateClan(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    const fields = clanFields(body);
+    rateLimiter.check(`clan-create:${user.id}`, { max: 5, windowMs: 24 * 60 * 60 * 1000 });
+    const clanId = await db.transaction(async () => {
+      if (await membershipOf(character.id)) {
+        throw new ApiError(409, 'already_in_clan',
+          'Este personagem já está num clã. Sai primeiro para fundar outro.');
+      }
+      const taken = await db.get('SELECT id FROM clans WHERE name_key = ?',
+        [fields.name_key]);
+      if (taken) {
+        throw new ApiError(409, 'clan_name_taken',
+          'Já existe um clã com esse nome no Galático.');
+      }
+      const id = security.newId();
+      await db.run(`INSERT INTO clans
+        (id, name, name_key, emblem, color, motto, leader_character_id,
+         open_join, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, fields.name, fields.name_key, fields.emblem, fields.color,
+        fields.motto, character.id, fields.open_join, nowIso(), nowIso()]);
+      await db.run(`INSERT INTO clan_members
+        (character_id, clan_id, user_id, role, joined_at)
+        VALUES (?, ?, ?, 'leader', ?)`,
+      [character.id, id, user.id, nowIso()]);
+      await audit('user', user.id, 'clan.create', 'clan', id,
+        { name: fields.name }, ip);
+      return id;
+    });
+    const membership = await membershipOf(character.id);
+    return { status: 201, body: { clan: await clanDetail(clanId, membership) } };
+  }
+
+  async function handleJoinClan(req, clanId, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    rateLimiter.check(`clan-join:${user.id}`, { max: 20, windowMs: 60 * 60 * 1000 });
+    const result = await db.transaction(async () => {
+      const clan = await db.get('SELECT * FROM clans WHERE id = ?', [clanId]);
+      if (!clan) throw notFound('Clã');
+      const existing = await membershipOf(character.id);
+      if (existing && existing.clan_id === clanId) {
+        return { clan, duplicate: true };
+      }
+      if (existing) {
+        throw new ApiError(409, 'already_in_clan',
+          'Este personagem já está noutro clã. Sai primeiro.');
+      }
+      if (Number(clan.open_join) !== 1) {
+        throw new ApiError(403, 'clan_closed',
+          'Este clã está fechado a entradas novas (decisão do líder).');
+      }
+      const count = Number((await db.get(
+        'SELECT COUNT(*) AS n FROM clan_members WHERE clan_id = ?',
+        [clanId])).n) || 0;
+      if (count >= CLAN_CAPACITY) {
+        throw new ApiError(409, 'clan_full',
+          `Clã cheio (${CLAN_CAPACITY} membros). Escolhe outro ou funda o teu.`);
+      }
+      await db.run(`INSERT INTO clan_members
+        (character_id, clan_id, user_id, role, joined_at)
+        VALUES (?, ?, ?, 'member', ?)`,
+      [character.id, clanId, user.id, nowIso()]);
+      if (clan.leader_character_id) {
+        const leader = await db.get(
+          'SELECT user_id FROM clan_members WHERE character_id = ?',
+          [clan.leader_character_id]);
+        if (leader) {
+          await notify(leader.user_id, clan.leader_character_id, 'clan_join',
+            `${character.name} entrou no clã «${clan.name}».`,
+            { clan_id: clanId });
+        }
+      }
+      await audit('user', user.id, 'clan.join', 'clan', clanId, {}, ip);
+      return { clan, duplicate: false };
+    });
+    const membership = await membershipOf(character.id);
+    return { status: result.duplicate ? 200 : 201, body: {
+      clan: await clanDetail(clanId, membership),
+      duplicate: result.duplicate } };
+  }
+
+  // Saída partilhada (leave + apagar conta): líder transfere para o
+  // membro mais antigo; último membro dissolve o clã. Deve correr
+  // dentro de transação quando chamado do apagamento de conta.
+  async function removeClanMembership(membership, ip) {
+    const clan = await db.get('SELECT * FROM clans WHERE id = ?',
+      [membership.clan_id]);
+    await db.run('DELETE FROM clan_members WHERE character_id = ?',
+      [membership.character_id]);
+    if (!clan) return { dissolved: false, new_leader: null };
+    const remaining = await db.all(`SELECT * FROM clan_members
+      WHERE clan_id = ? ORDER BY joined_at ASC`, [clan.id]);
+    if (remaining.length === 0) {
+      await db.run('DELETE FROM clans WHERE id = ?', [clan.id]);
+      return { dissolved: true, new_leader: null, clan_name: clan.name };
+    }
+    let newLeader = null;
+    if (membership.role === 'leader'
+        || clan.leader_character_id === membership.character_id) {
+      newLeader = remaining[0];
+      await db.run("UPDATE clan_members SET role = 'leader' WHERE character_id = ?",
+        [newLeader.character_id]);
+      await db.run(`UPDATE clans SET leader_character_id = ?, updated_at = ?
+        WHERE id = ?`, [newLeader.character_id, nowIso(), clan.id]);
+      await notify(newLeader.user_id, newLeader.character_id, 'clan_leader',
+        `És agora líder do clã «${clan.name}» (liderança transferida).`,
+        { clan_id: clan.id });
+    }
+    return { dissolved: false, new_leader: newLeader, clan_name: clan.name };
+  }
+
+  async function handleLeaveClan(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    const result = await db.transaction(async () => {
+      const membership = await membershipOf(character.id);
+      if (!membership) {
+        throw new ApiError(409, 'not_in_clan', 'Este personagem não está num clã.');
+      }
+      const out = await removeClanMembership(membership, ip);
+      await audit('user', user.id, 'clan.leave', 'clan',
+        membership.clan_id, { dissolved: out.dissolved }, ip);
+      return out;
+    });
+    return { status: 200, body: { ok: true, clan: null,
+      dissolved: result.dissolved,
+      message: result.dissolved
+        ? 'Saíste e o clã foi dissolvido (eras o último membro).'
+        : 'Saíste do clã. Podes entrar noutro ou fundar o teu.' } };
+  }
+
+  async function requireClanLeader(user, clanId, characterId) {
+    const character = await ownedCharacter(user.id, characterId || '');
+    const membership = await membershipOf(character.id);
+    if (!membership || membership.clan_id !== clanId
+        || membership.role !== 'leader') {
+      throw new ApiError(403, 'not_clan_leader',
+        'Só o líder do clã pode fazer isto.');
+    }
+    const clan = await db.get('SELECT * FROM clans WHERE id = ?', [clanId]);
+    if (!clan) throw notFound('Clã');
+    return { character, membership, clan };
+  }
+
+  async function handleUpdateClan(req, clanId, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const { membership } = await requireClanLeader(user, clanId,
+      body.character_id);
+    const fields = clanFields(body, { partial: true });
+    delete fields.name; delete fields.name_key; // nome é identidade fixa
+    const sets = []; const params = [];
+    for (const key of ['emblem', 'color', 'motto', 'open_join']) {
+      if (fields[key] !== undefined) { sets.push(`${key} = ?`); params.push(fields[key]); }
+    }
+    if (sets.length) {
+      sets.push('updated_at = ?'); params.push(nowIso(), clanId);
+      await db.run(`UPDATE clans SET ${sets.join(', ')} WHERE id = ?`, params);
+      await audit('user', user.id, 'clan.update', 'clan', clanId,
+        { fields: Object.keys(fields) }, ip);
+    }
+    return { status: 200, body: { clan: await clanDetail(clanId, membership) } };
+  }
+
+  async function handleClanMemberAction(req, clanId, action, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const { character, clan } = await requireClanLeader(user, clanId,
+      body.character_id);
+    const targetId = String(body.target_character_id || '');
+    if (targetId === character.id) {
+      throw badRequest('own_clan_action',
+        action === 'kick' ? 'Não te podes expulsar a ti próprio (usa Sair).'
+          : 'Já és o líder do clã.');
+    }
+    const target = await db.get(`SELECT * FROM clan_members
+      WHERE character_id = ? AND clan_id = ?`, [targetId, clanId]);
+    if (!target) throw notFound('Membro do clã');
+    await db.transaction(async () => {
+      if (action === 'kick') {
+        await db.run('DELETE FROM clan_members WHERE character_id = ?',
+          [targetId]);
+        await notify(target.user_id, targetId, 'clan_kick',
+          `Foste removido do clã «${clan.name}» pelo líder. Podes entrar noutro clã.`,
+          { clan_id: clanId });
+      } else { // transfer
+        await db.run("UPDATE clan_members SET role = 'member' WHERE character_id = ?",
+          [character.id]);
+        await db.run("UPDATE clan_members SET role = 'leader' WHERE character_id = ?",
+          [targetId]);
+        await db.run(`UPDATE clans SET leader_character_id = ?, updated_at = ?
+          WHERE id = ?`, [targetId, nowIso(), clanId]);
+        await notify(target.user_id, targetId, 'clan_leader',
+          `És agora líder do clã «${clan.name}».`, { clan_id: clanId });
+      }
+      await audit('user', user.id, `clan.${action}`, 'clan', clanId,
+        { target_character_id: targetId }, ip);
+    });
+    const membership = await membershipOf(character.id);
+    return { status: 200, body: { clan: await clanDetail(clanId, membership) } };
+  }
+
+  async function requireClanMember(user, clanId, characterId) {
+    const character = await ownedCharacter(user.id, characterId || '');
+    const membership = await membershipOf(character.id);
+    if (!membership || membership.clan_id !== clanId) {
+      throw new ApiError(403, 'not_clan_member',
+        'O chat do clã é só para membros.');
+    }
+    return { character, membership };
+  }
+
+  async function handleClanMessages(req, clanId, url) {
+    const { user } = await authenticate(req);
+    await requireClanMember(user, clanId,
+      url.searchParams.get('character_id') || '');
+    const limit = Math.min(100, Math.max(1,
+      Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const rows = (await db.all(`SELECT m.*, c.name AS character_name, u.username
+      FROM clan_messages m
+      JOIN characters c ON c.id = m.character_id
+      JOIN users u ON u.id = m.user_id
+      WHERE m.clan_id = ? AND m.status = 'visible'
+      ORDER BY m.created_at DESC, m.id DESC LIMIT ?`, [clanId, limit])).reverse();
+    const blocked = new Set((await db.all(
+      'SELECT blocked_user_id FROM chat_blocks WHERE blocker_user_id = ?',
+      [user.id])).map((r) => r.blocked_user_id));
+    return { status: 200, body: { messages: rows
+      .filter((r) => !blocked.has(r.user_id)).map((r) => ({
+        id: r.id, body: r.body, character_id: r.character_id,
+        character_name: r.character_name, username: r.username,
+        is_me: r.user_id === user.id, created_at: r.created_at,
+      })) } };
+  }
+
+  async function handleClanMessageSend(req, clanId, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const { character } = await requireClanMember(user, clanId,
+      body.character_id);
+    rateLimiter.check(`clan-chat:${user.id}`, { max: 12, windowMs: 60 * 1000 });
+    const mute = await db.get('SELECT * FROM chat_mutes WHERE user_id = ?',
+      [user.id]);
+    if (mute && (!mute.expires_at || mute.expires_at > nowIso())) {
+      throw new ApiError(403, 'chat_muted', 'Chat silenciado pela moderação.');
+    }
+    const text = moderateChatText(body.body);
+    const last = await db.get(`SELECT body, created_at FROM clan_messages
+      WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, [user.id]);
+    if (last && last.body === text
+        && Date.now() - Date.parse(last.created_at) < 30000) {
+      throw new ApiError(429, 'duplicate_message',
+        'Não repita a mesma mensagem tão rápido.');
+    }
+    const row = { id: security.newId(), created_at: nowIso() };
+    await db.run(`INSERT INTO clan_messages
+      (id, clan_id, user_id, character_id, body, status, created_at)
+      VALUES (?, ?, ?, ?, ?, 'visible', ?)`,
+    [row.id, clanId, user.id, character.id, text, row.created_at]);
+    await audit('user', user.id, 'clan.chat_send', 'clan', clanId, {}, ip);
+    return { status: 201, body: { message: {
+      id: row.id, body: text, character_id: character.id,
+      character_name: character.name, username: user.username,
+      is_me: true, created_at: row.created_at } } };
+  }
+
+  async function rankedOf(characterId) {
+    const r = await db.get('SELECT * FROM pvp_ratings WHERE character_id = ?',
+      [characterId]);
+    const v = await db.get(
+      'SELECT visible FROM ranked_visibility WHERE character_id = ?',
+      [characterId]);
+    const rating = r ? Number(r.rating) : 1000;
+    return { rating, wins: r ? Number(r.wins) : 0,
+      losses: r ? Number(r.losses) : 0,
+      visible: Boolean(v && Number(v.visible) === 1),
+      tier: rankedTier(rating) };
+  }
+
+  async function handleRankedLeaderboard(req, url) {
+    const { user } = await authenticate(req);
+    let me = null;
+    const cid = url.searchParams.get('character_id') || '';
+    if (cid) {
+      const character = await ownedCharacter(user.id, cid);
+      me = await rankedOf(character.id);
+      me.character_id = character.id;
+      me.character_name = character.name;
+      me.position = null;
+      if (me.visible && me.wins + me.losses > 0) {
+        const above = Number((await db.get(`SELECT COUNT(*) AS n
+          FROM pvp_ratings r
+          JOIN ranked_visibility v ON v.character_id = r.character_id
+          WHERE v.visible = 1 AND (r.wins + r.losses) > 0
+            AND (r.rating > ? OR (r.rating = ? AND r.wins > ?))`,
+        [me.rating, me.rating, me.wins])).n) || 0;
+        me.position = above + 1;
+      }
+    }
+    const rows = await db.all(`SELECT r.character_id, r.rating, r.wins,
+        r.losses, c.name AS character_name, u.username,
+        m.clan_id, cl.name AS clan_name, cl.emblem AS clan_emblem
+      FROM pvp_ratings r
+      JOIN ranked_visibility v ON v.character_id = r.character_id
+        AND v.visible = 1
+      JOIN characters c ON c.id = r.character_id
+      JOIN users u ON u.id = c.user_id
+      LEFT JOIN clan_members m ON m.character_id = r.character_id
+      LEFT JOIN clans cl ON cl.id = m.clan_id
+      WHERE (r.wins + r.losses) > 0
+      ORDER BY r.rating DESC, r.wins DESC, r.updated_at ASC LIMIT 50`);
+    return { status: 200, body: {
+      entries: rows.map((r, i) => ({
+        position: i + 1, character_id: r.character_id,
+        character_name: r.character_name, username: r.username,
+        rating: Number(r.rating), wins: Number(r.wins),
+        losses: Number(r.losses), tier: rankedTier(Number(r.rating)),
+        clan_name: r.clan_name || null, clan_emblem: r.clan_emblem || null,
+        is_me: Boolean(me && me.character_id === r.character_id),
+      })),
+      me,
+      note: 'Ranked online seguro: só jogadores reais que aceitaram aparecer (opt-in), rating do PvP autoritativo sem Prismas em jogo e anti-farm de 3 jogos com rating/dia por par. Sem jogadores fictícios.',
+    } };
+  }
+
+  async function handleRankedVisibility(req, body, ip) {
+    const { user } = await authenticate(req);
+    requireObject(body);
+    const character = await ownedCharacter(user.id, body.character_id || '');
+    if (typeof body.visible !== 'boolean') {
+      throw badRequest('invalid_visibility', 'visible deve ser true/false.');
+    }
+    await db.run(`INSERT INTO ranked_visibility
+      (character_id, user_id, visible, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (character_id) DO UPDATE SET
+        visible = excluded.visible, updated_at = excluded.updated_at`,
+    [character.id, user.id, body.visible ? 1 : 0, nowIso()]);
+    await audit('user', user.id, 'ranked.visibility', 'character',
+      character.id, { visible: body.visible }, ip);
+    return { status: 200, body: { ranked: await rankedOf(character.id) } };
   }
 
   // ---------- roteamento ----------
@@ -4134,6 +4692,12 @@ function createApp(config) {
           note: 'Jornada de estreia de 8 marcos a partir do progresso real, tutorial pulável, retenção sem FOMO e auditoria uma-mão/acessibilidade. Sem dinheiro real.' },
         // 0.31.0 comunidade viva: evento da semana + objetivo global real.
         community,
+        // 0.32.0 comunidade online real: clãs/chat/ranked opt-in.
+        online_community: { clans: true, clan_chat_moderated: true,
+          clan_capacity: CLAN_CAPACITY, ranked_online: true,
+          ranked_opt_in: true, ranked_prismas_at_stake: false,
+          ranked_anti_farm_pair_per_day: 3,
+          note: 'Clãs e ranked de jogadores reais do Galático; leaderboard só com opt-in, sem Prismas em jogo e sem jogadores fictícios.' },
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4148,7 +4712,8 @@ function createApp(config) {
           'mundo_habitado_presenca_mapa', 'convites_pvp_troca_mapa',
           'chat_contextual_baloes',
           'public_beta_1_0', 'jornada_estreia', 'auditoria_acessibilidade',
-          'comunidade_viva', 'evento_comunitario_semanal', 'objetivo_global'],
+          'comunidade_viva', 'evento_comunitario_semanal', 'objetivo_global',
+          'cla_online', 'chat_cla_moderado', 'ranked_online_seguro'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
@@ -4496,6 +5061,26 @@ function createApp(config) {
         && ['accept', 'decline', 'cancel'].includes(seg[4])) {
         return (await handlePvpAction(req, seg[3], seg[4], ip));
       }
+      throw notFound('Rota');
+    }
+    // 0.32.0 clãs online reais + chat de clã moderado.
+    if (seg[1] === 'clans') {
+      if (seg.length === 2 && method === 'GET') return (await handleListClans(req, url));
+      if (seg.length === 2 && method === 'POST') return (await handleCreateClan(req, body, ip));
+      if (seg.length === 3 && seg[2] === 'me' && method === 'GET') return (await handleMyClan(req, url));
+      if (seg.length === 3 && seg[2] === 'leave' && method === 'POST') return (await handleLeaveClan(req, body, ip));
+      if (seg.length === 4 && seg[3] === 'join' && method === 'POST') return (await handleJoinClan(req, seg[2], body, ip));
+      if (seg.length === 4 && seg[3] === 'update' && method === 'POST') return (await handleUpdateClan(req, seg[2], body, ip));
+      if (seg.length === 4 && seg[3] === 'kick' && method === 'POST') return (await handleClanMemberAction(req, seg[2], 'kick', body, ip));
+      if (seg.length === 4 && seg[3] === 'transfer' && method === 'POST') return (await handleClanMemberAction(req, seg[2], 'transfer', body, ip));
+      if (seg.length === 4 && seg[3] === 'messages' && method === 'GET') return (await handleClanMessages(req, seg[2], url));
+      if (seg.length === 4 && seg[3] === 'messages' && method === 'POST') return (await handleClanMessageSend(req, seg[2], body, ip));
+      throw notFound('Rota');
+    }
+    // 0.32.0 ranked online seguro (opt-in, sem Prismas).
+    if (seg[1] === 'ranked') {
+      if (seg.length === 3 && seg[2] === 'leaderboard' && method === 'GET') return (await handleRankedLeaderboard(req, url));
+      if (seg.length === 3 && seg[2] === 'visibility' && method === 'POST') return (await handleRankedVisibility(req, body, ip));
       throw notFound('Rota');
     }
     if (seg[1] === 'notifications') {

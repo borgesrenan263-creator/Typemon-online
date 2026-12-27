@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.31.0
+# Typemon Online — Backend 0.32.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -39,7 +39,18 @@ determinístico com objetivo global real — `GET /api/community`,
 `POST /api/community/contribute` autenticado e idempotente (máximo
 por personagem/semana com teto, tabela aditiva
 `community_contributions`) e bloco `community` no `/api/status`.
-Detalhe em `docs/beta-publico-vivo-0.31.md`.
+Detalhe em `docs/beta-publico-vivo-0.31.md`. Na **0.32.0**
+(comunidade online real + lançamento; live 0.31.0 verificado
+2026-12-27 19:33 WET, /api/community 200): clãs online
+de jogadores reais (`/api/clans*`: fundar/entrar/sair/liderança/
+chat de clã moderado/pontos da semana das contribuições dos
+membros, tabelas aditivas `clans`/`clan_members`/`clan_messages`)
+e ranked online seguro (`/api/ranked/leaderboard` +
+`/api/ranked/visibility`, opt-in, rating do PvP autoritativo sem
+Prismas, tabela `ranked_visibility`), bloco `online_community` no
+`/api/status` e evento comunitário com progresso/restante/fim da
+semana. RGPD exporta clã/chat/ranked e apagar conta sai dos clãs.
+Detalhe em `docs/comunidade-online-0.32.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.

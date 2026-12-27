@@ -613,6 +613,48 @@ CREATE TABLE IF NOT EXISTS community_contributions (
 );
 CREATE INDEX IF NOT EXISTS idx_community_week ON community_contributions (week_key);
 
+-- 0.32.0 Comunidade Online Real: clãs de jogadores reais (um por
+-- personagem), chat de clã moderado e visibilidade opt-in do ranked
+-- online. Tudo aditivo; pontos semanais derivam de
+-- community_contributions (sem farm novo nem jogadores fictícios).
+CREATE TABLE IF NOT EXISTS clans (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  name_key            TEXT NOT NULL UNIQUE,
+  emblem              TEXT NOT NULL DEFAULT '◆',
+  color               TEXT NOT NULL DEFAULT 'prisma',
+  motto               TEXT NOT NULL DEFAULT '',
+  leader_character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  open_join           INTEGER NOT NULL DEFAULT 1 CHECK (open_join IN (0,1)),
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clan_members (
+  character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
+  clan_id      TEXT NOT NULL REFERENCES clans (id) ON DELETE CASCADE,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  role         TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('leader','member')),
+  joined_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members (clan_id, joined_at);
+CREATE TABLE IF NOT EXISTS clan_messages (
+  id           TEXT PRIMARY KEY,
+  clan_id      TEXT NOT NULL REFERENCES clans (id) ON DELETE CASCADE,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  body         TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible','deleted')),
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clan_messages_clan ON clan_messages (clan_id, created_at);
+-- Ranked online seguro: leaderboard só com opt-in explícito do jogador.
+CREATE TABLE IF NOT EXISTS ranked_visibility (
+  character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  visible      INTEGER NOT NULL DEFAULT 0 CHECK (visible IN (0,1)),
+  updated_at   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS local_imports (
   character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
   user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,

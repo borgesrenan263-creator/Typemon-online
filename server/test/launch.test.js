@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.31.0');
+    assert.equal(st.json.version, '0.32.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -116,7 +116,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.31.0');
+    assert.equal(health.json.version, '0.32.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }

@@ -4,6 +4,24 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.32.0] — Comunidade Online Real + Lançamento
+- Live verificado só leitura: 19:21 WET ainda **0.30.0** após o
+  push 0.31.0 `8d37d7c`; 19:33 já **0.31.0** (redeploy ~19:21,
+  `/api/community` 200, objetivo global 0/1000, pagamentos
+  desativados).
+- **Clã online real**: tabelas aditivas `clans`/`clan_members`/
+  `clan_messages`, fundar/entrar/sair/liderança/chat moderado,
+  pontos da semana das contribuições comunitárias dos membros.
+- **Ranked online seguro**: leaderboard só com opt-in
+  (`ranked_visibility`), rating do PvP autoritativo sem Prismas,
+  anti-farm por par; bloco `online_community` no `/api/status`.
+- Evento comunitário polish, save v22, kits `docs/topidle-0.32/`
+  e Play; site anuncia clã/ranked. Sem cadastrar/pagar/segredos.
+  Detalhe em `docs/comunidade-online-0.32.md`.
+- Próximo registado: GM/concierge + economia Prisma (0.33–0.35)
+  com dinheiro real desligado; ativação só com regularização,
+  provedor oficial e decisão expressa do Renan.
+
 ## [0.31.0] — Beta Público Vivo + Comunidade
 - Live verificado só leitura: 19:08 WET ainda **0.29.0** após o
   push 0.30.0 `4e73772`; 19:10 já **0.30.0** (uptime 70 s,
