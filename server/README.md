@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.25.0
+# Typemon Online — Backend 0.24.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,

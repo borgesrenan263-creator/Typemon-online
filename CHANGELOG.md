@@ -4,6 +4,19 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.26.0] — Online público validado + polish de lançamento
+- Live verificado só leitura: 17:53 ainda **0.11.0** (`/api/status`
+  404), 17:58 já **0.25.0** (`/api/status` 200, captura oficial
+  ligada) — o redeploy entrou durante o sprint.
+  `render.yaml` ganha `branch: main` + `autoDeploy: true` explícitos;
+  diagnóstico e correção no painel em `docs/online-publico-0.26.md`.
+- Cliente/site mostram a versão real do servidor, avisam se estiver
+  atrás do cliente, fallback `/health`, cold start com retry/texto de
+  espera e onboarding online em 4 passos. Save v16 aditivo.
+- README/site com capa/screenshots **SVG originais leves** (texto):
+  push só-texto já não deixa imagens quebradas.
+- `/api/status` com `min_client_version`/`features`/`cold_start_note`.
+
 ## [0.25.0] — Polimento de lançamento + Retenção sem FOMO
 - Auditoria início→fim (login/lobby/mundo/batalha/captura/menu/
   economia/social/online/beta): textos PT-PT, lobby compactado,

@@ -1,5 +1,5 @@
 'use strict';
-// 0.25.0 — Lançamento Online Pronto: captura oficial no mundo (servidor
+// 0.26.0 — Online Público Validado + Lançamento Online Pronto: captura oficial no mundo (servidor
 // rola encontro e cada tentativa), Supremo atómico, status/métricas,
 // manutenção e headers. Sem publicar, sem dinheiro real.
 const test = require('node:test');
@@ -62,18 +62,23 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.25.0');
+    assert.equal(st.json.version, '0.26.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
     assert.equal(st.json.topidle.configured, false);
     assert.equal(st.json.capture.official_encounters, true);
+    assert.equal(st.json.min_client_version, '0.21.0');
+    assert.ok(st.json.features.includes('captura_oficial'));
+    assert.ok(st.json.features.includes('chat_moderado'));
+    assert.match(st.json.cold_start_note, /dorme/);
     assert.equal(st.headers.get('x-content-type-options'), 'nosniff');
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.25.0');
+    assert.equal(health.json.version, '0.26.0');
     assert.ok(health.json.uptime_seconds >= 0);
+    assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }
 });
 

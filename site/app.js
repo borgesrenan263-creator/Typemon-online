@@ -1,9 +1,11 @@
-// Página oficial do Typemon Online (0.25.0): liga botões só ao que
-// estiver configurado em config.js; estado do servidor via /api/status.
+// Página oficial do Typemon Online (0.26.0): liga botões só ao que
+// estiver configurado em config.js; estado do servidor via /api/status
+// com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
+  var CLIENT_VERSION = "0.26.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -34,23 +36,76 @@
     }
     return;
   }
-  fetch(cfg.apiUrl.replace(/\/$/, "") + "/api/status")
-    .then(function (r) { return r.json(); })
-    .then(function (data) {
-      if (!statusText) return;
-      if (data.maintenance) {
-        statusText.textContent = "Servidor Galático em manutenção — o modo local continua disponível.";
-      } else {
-        statusEl.classList.add("online");
-        statusText.textContent =
-          "Servidor Galático no ar (v" + data.version + ") • " +
-          data.online + " jogador(es) online • captura oficial ligada.";
-      }
-    })
-    .catch(function () {
-      if (statusText) {
-        statusText.textContent =
-          "Servidor Galático a acordar ou indisponível agora — tenta de novo daqui a pouco.";
-      }
+  var base = cfg.apiUrl.replace(/\/$/, "");
+
+  function newer(a, b) { // a > b em semver simples
+    var pa = String(a || "0").split("."), pb = String(b || "0").split(".");
+    for (var i = 0; i < 3; i++) {
+      var d = (parseInt(pa[i], 10) || 0) - (parseInt(pb[i], 10) || 0);
+      if (d) return d > 0;
+    }
+    return false;
+  }
+
+  function show(data, legacy) {
+    if (!statusText || !data || !data.version) return false;
+    if (data.maintenance) {
+      statusText.textContent =
+        "Servidor Galático (v" + data.version + ") em manutenção — o modo local continua disponível.";
+      return true;
+    }
+    if (statusEl) statusEl.classList.add("online");
+    if (legacy || newer(CLIENT_VERSION, data.version)) {
+      // Servidor live atrás do cliente: dizer a versão real, sem fingir
+      // captura oficial/estado novo que o pacote antigo não tem.
+      statusText.textContent = newer("0.24.0", data.version)
+        ? "Servidor Galático no ar (v" + data.version + ", a atualizar para a v" +
+          CLIENT_VERSION + " no Render) • contas e presença da versão atual; " +
+          "captura oficial nova liga após o redeploy."
+        : "Servidor Galático no ar (v" + data.version + ") • captura oficial, " +
+          "presença, chat, PvP, trocas e Market ligados • atualização v" +
+          CLIENT_VERSION + " a caminho no Render.";
+    } else {
+      statusText.textContent =
+        "Servidor Galático no ar (v" + data.version + ") • " +
+        (data.online || 0) + " jogador(es) online • captura oficial ligada.";
+    }
+    return true;
+  }
+
+  function getJson(path) {
+    return fetch(base + path).then(function (r) {
+      return r.json().then(function (data) {
+        if (!r.ok) throw new Error(path + " " + r.status);
+        return data;
+      });
     });
+  }
+
+  var attempt = 0;
+  function check() {
+    attempt += 1;
+    if (statusText && attempt > 1) {
+      statusText.textContent =
+        "Servidor Galático a acordar (plano grátis dorme; pode demorar ~1 min) — tentativa " +
+        attempt + "…";
+    }
+    getJson("/api/status")
+      .then(function (data) { if (!show(data, false)) throw new Error("status vazio"); })
+      .catch(function () {
+        // Pacote antigo sem /api/status: /health diz a versão real.
+        return getJson("/health").then(function (data) {
+          if (!show(data, true)) throw new Error("health vazio");
+        });
+      })
+      .catch(function () {
+        if (attempt < 4) {
+          setTimeout(check, attempt * 8000); // cold start: 8s/16s/24s
+        } else if (statusText) {
+          statusText.textContent =
+            "Servidor Galático indisponível agora — o modo local continua; tenta de novo daqui a pouco.";
+        }
+      });
+  }
+  check();
 })();

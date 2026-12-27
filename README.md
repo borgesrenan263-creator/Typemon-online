@@ -1,13 +1,13 @@
 # Typemon Online
 
-![Capa do Typemon Online](assets/capa.png)
+![Capa do Typemon Online](assets/capa.svg)
 
 **RPG de coleção original em português** — explora Neo Brisa Serena e 6
 biomas vivos, captura e evolui **180 espécies** em 60 famílias, vence
 ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 
 🌌 **Backend oficial LIVE:** https://typemon-online-server.onrender.com
-(`GET /health` · `GET /api/status` após a atualização 0.25.0)
+(`GET /health` · `GET /api/status` live 0.25.0 verificado a 2026-12-27; 0.26.0 após o próximo push)
 
 > **Sem dinheiro real.** Prismas são moeda virtual do jogo; compras,
 > vendas e pagamentos reais estão desativados. Arte, código, nomes e
@@ -17,9 +17,9 @@ ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 
 | Cidade e biomas | Batalha e captura |
 |---|---|
-| ![Cidade](assets/screenshots/cidade.png) | ![Batalha](assets/screenshots/batalha.png) |
+| ![Cidade](assets/screenshots/cidade.svg) | ![Batalha](assets/screenshots/batalha.svg) |
 | **Typelog — 180 espécies** | **Objetivos sem FOMO** |
-| ![Typelog](assets/screenshots/typelog.png) | ![Objetivos](assets/screenshots/objetivos.png) |
+| ![Typelog](assets/screenshots/typelog.svg) | ![Objetivos](assets/screenshots/objetivos.svg) |
 
 - **180 espécies / 60 famílias** com arte pintada própria, shiny,
   animação, ranks D–SSS, naturezas, habilidades e ultimates.
@@ -39,7 +39,7 @@ ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 - **Clientes:** APK Android e build web (Godot 4) com fallback local
   honesto sem rede — o servidor oficial já vem pré-preenchido no login.
 
-![Login Galático](assets/screenshots/login-galatico.png)
+![Login Galático](assets/screenshots/login-galatico.svg)
 
 ## Arquitetura
 
@@ -63,7 +63,8 @@ Postgres (Neon) em produção · SQLite em dev/testes
   estado ao vivo via `/api/status`), sem rastreio nem cookies.
 - `render.yaml` — Blueprint Render: Web Service Node + Static Site.
 - `docs/` — guias de hospedagem, lançamento, beta/RGPD e TopIdle.
-- `assets/` — capa, ícone e screenshots para a página do repositório.
+- `assets/` — capa, ícone e screenshots **SVG originais leves** (texto,
+  entram no push; PNG/JPG locais não são referenciados).
 
 ## Como rodar (local)
 
@@ -87,7 +88,7 @@ só no painel do provedor.
 3. Preencher no painel: `DATABASE_URL` (Neon) e guardar o
    `ADMIN_TOKEN` gerado num gestor de senhas. `PUBLIC_SITE_URL` e
    `ALLOWED_ORIGINS` quando o endereço oficial do site existir.
-4. Confirmar `GET /health` → `version: 0.25.0`,
+4. Confirmar `GET /health` → `version: 0.26.0` e `GET /api/status` → 200,
    `payments_enabled: false`, `database: postgres`.
 5. Pushes para `main` redeployam automaticamente no Render.
 
@@ -103,9 +104,11 @@ Guia completo e runbook: `docs/hospedagem-render.md` e
 - ✅ Mundo vivo, história, batalha/caça, arte premium das 180 espécies
 - ✅ Backend/online autoritativo, economia segura, beta/RGPD
 - ✅ Temporada Prisma, clã/ranked locais, captura oficial, site oficial
-- ✅ **0.25.0** — polimento de lançamento, retenção sem FOMO,
-  tutorial/ajuda, servidor Galático oficial LIVE
-- ⏳ Atualização do pacote no Render (este push) → validação 2 aparelhos
+- ✅ **0.25.0** — polimento de lançamento, retenção sem FOMO, tutorial/ajuda
+- ✅ **0.26.0** — online público validado: compatibilidade/cold start,
+  onboarding, README/site em SVG (push só-texto sem imagens quebradas),
+  `autoDeploy` explícito no Blueprint
+- ⏳ Redeploy Render 0.26.0 (live já 0.25.0) → validação 2 aparelhos
 - ⏳ Cadastro TopIdle + recompensa por voto (webhook já pronto)
 - ⏳ Guildas/ranked online reais, novas famílias/biomas sazonais
 - ⏳ Play Store (conta de desenvolvedor e keystore de release do autor)

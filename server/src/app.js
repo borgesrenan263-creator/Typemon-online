@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.25.0';
+const VERSION = '0.26.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -177,7 +177,7 @@ function createApp(config) {
   const db = createDatabase(config);
   const rateLimiter = new RateLimiter();
   const startedAt = Date.now();
-  // 0.25.0 métricas em memória (sem PII): contadores por rota-modelo,
+  // 0.26.0 métricas em memória (sem PII): contadores por rota-modelo,
   // erros e latência agregada. Lidas só pelo admin; reiniciam no deploy.
   const metrics = { requests: 0, errors: 0, total_ms: 0, max_ms: 0,
     by_route: {}, encounters_created: 0, capture_attempts: 0,
@@ -2724,7 +2724,7 @@ function createApp(config) {
     return { status: 200, body: { ok: true, blocked: !unblock, username: body.username } };
   }
 
-  // ----- encontros oficiais (anti-forja) — 0.25.0 -----
+  // ----- encontros oficiais (anti-forja) — 0.26.0 -----
   // O servidor rola espécie/rank/shiny/nível E cada tentativa de captura.
   // O cliente só informa bioma, dica de nível (limitada à banda), Catchboll
   // e uma leitura de HP/status limitada (nunca espécie/rank/shiny/chance).
@@ -3987,7 +3987,7 @@ function createApp(config) {
     const method = req.method;
     let seg = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
 
-    // 0.25.0 estado público de lançamento (sem segredos/PII): a página
+    // 0.26.0 estado público de lançamento (sem segredos/PII): a página
     // oficial e o cliente mostram isto; URL só se configurada pelo Renan.
     if (method === 'GET' && url.pathname === '/api/status') {
       let online = 0;
@@ -4006,6 +4006,14 @@ function createApp(config) {
           game_id_configured: Boolean(config.topidle && config.topidle.gameId) },
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
+        // 0.26.0 compatibilidade: cliente compara version/min_client_version
+        // e mostra aviso honesto se o servidor estiver atrás (redeploy).
+        min_client_version: '0.21.0',
+        features: ['contas', 'presenca', 'chat_moderado', 'pvp_amigavel',
+          'trocas_dupla_confirmacao', 'market_escrow', 'leilao',
+          'captura_oficial', 'supremos_serial_global', 'notificacoes',
+          'rgpd_export_delete', 'topidle_webhook'],
+        cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
 
@@ -4025,6 +4033,7 @@ function createApp(config) {
         server_id: config.serverId, server_name: config.serverName,
         database: db.kind, payments_enabled: false,
         maintenance: Boolean(config.maintenanceMode),
+        min_client_version: '0.21.0',
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
         servers: config.servers.map((srv) => srv.id === config.serverId
           ? { ...srv, status: 'online', online } : { ...srv, online: null }) } };
@@ -4042,7 +4051,7 @@ function createApp(config) {
 
     if (seg[0] !== 'api') throw notFound('Rota');
 
-    // Manutenção (0.25.0): mutações de jogadores pausadas com erro claro;
+    // Manutenção (0.26.0): mutações de jogadores pausadas com erro claro;
     // leitura, health/status, admin e webhook TopIdle continuam.
     if (config.maintenanceMode && method !== 'GET'
       && seg[1] !== 'admin' && seg[1] !== 'webhooks'
