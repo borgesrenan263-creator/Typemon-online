@@ -4,6 +4,22 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.31.0] — Beta Público Vivo + Comunidade
+- Live verificado só leitura: 19:08 WET ainda **0.29.0** após o
+  push 0.30.0 `4e73772`; 19:10 já **0.30.0** (uptime 70 s,
+  `public_beta.journey=true`, pagamentos desativados) —
+  redeploy ~19:09, atrasado como antes.
+- **Comunidade viva**: evento semanal (4 em rotação) por delta real,
+  3 patamares idempotentes com entrega automática na virada (sem
+  FOMO), hub clã/ranked/temporada/rota, save v21 aditivo.
+- **Objetivo global real** no backend: tabela aditiva
+  `community_contributions`, `GET /api/community`,
+  `POST /api/community/contribute` idempotente com teto por
+  personagem/semana e bloco `community` no `/api/status`.
+- Kits `docs/topidle-0.31/` e Play; site anuncia a comunidade.
+  Sem cadastrar/pagar/segredos. Detalhe em
+  `docs/beta-publico-vivo-0.31.md`.
+
 ## [0.30.0] — Lançamento Público Pronto 1.0-beta
 - Live verificado só leitura: 18:55 WET ainda **0.28.0** após o
   push 0.29.0 `4fa9657`; 19:02 já **0.29.0** (uptime 429 s,

@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.27.0
+# Typemon Online — Backend 0.31.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -31,6 +31,15 @@ https://typemon-online-server.onrender.com (live 0.26.0 verificado
 `social` (limites públicos de presença/chat/PvP/trocas/Market) e
 `topidle.reward` (prémio virtual), kit final em `docs/topidle-0.27/`
 e diagnóstico autoDeploy em `docs/lancamento-topidle-social-0.27.md`.
+Na **0.28.0–0.30.0**: Rota Viva no `/api/status`, mundo habitado
+(presença com posição consentida) e jornada 1.0-beta anunciada
+(live 0.30.0 verificado 2026-12-27 19:10 WET). Na **0.31.0**
+(beta público vivo + comunidade): evento comunitário semanal
+determinístico com objetivo global real — `GET /api/community`,
+`POST /api/community/contribute` autenticado e idempotente (máximo
+por personagem/semana com teto, tabela aditiva
+`community_contributions`) e bloco `community` no `/api/status`.
+Detalhe em `docs/beta-publico-vivo-0.31.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.

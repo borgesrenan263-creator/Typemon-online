@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.30.0');
+    assert.equal(st.json.version, '0.31.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -116,7 +116,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.30.0');
+    assert.equal(health.json.version, '0.31.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }
@@ -294,5 +294,74 @@ test('0.29 mundo habitado: posição consentida/clamped, privacidade e atividade
     });
     assert.equal(hb.status, 200);
     assert.equal(hb.json.position_shared, false);
+  } finally { await ctx.close(); }
+});
+
+test('0.31 comunidade viva: objetivo global real, idempotente e com teto', async () => {
+  const ctx = await startApp();
+  try {
+    const st = await req(ctx.base, 'GET', '/api/status');
+    assert.equal(st.status, 200);
+    assert.ok(st.json.community);
+    assert.match(st.json.community.week_key, /^\d{4}-W\d{2}$/);
+    assert.ok(['festival_capturas', 'mutirao_vitorias',
+      'semana_exploracao', 'colheita_prisma'].includes(st.json.community.event_id));
+    assert.equal(st.json.community.total, 0);
+    assert.equal(st.json.community.contributors, 0);
+    assert.equal(st.json.community.no_fomo, true);
+    assert.equal(st.json.community.idempotent, true);
+    assert.ok(st.json.features.includes('comunidade_viva'));
+    assert.ok(st.json.features.includes('objetivo_global'));
+    const pub = await req(ctx.base, 'GET', '/api/community');
+    assert.equal(pub.status, 200);
+    assert.equal(pub.json.community.total, 0);
+    // Sem sessão não envia.
+    const anon = await req(ctx.base, 'POST', '/api/community/contribute', {
+      body: { character_id: 'x', amount: 5 },
+    });
+    assert.equal(anon.status, 401);
+    const ana = await player(ctx.base, 'ana_comunidade', 'Ana Comunidade');
+    const bob = await player(ctx.base, 'bob_comunidade', 'Bob Comunidade');
+    // Personagem de outro jogador: 404 sem revelar.
+    const alheio = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: bob.character.id, amount: 5 },
+    });
+    assert.equal(alheio.status, 404);
+    // Valor inválido recusado.
+    const invalido = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: ana.character.id, amount: -3 },
+    });
+    assert.equal(invalido.status, 422);
+    const cap = st.json.community.cap_per_character;
+    const send1 = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: ana.character.id, amount: 7 },
+    });
+    assert.equal(send1.status, 200);
+    assert.equal(send1.json.community.your_amount, 7);
+    assert.equal(send1.json.community.total, 7);
+    assert.equal(send1.json.community.contributors, 1);
+    // Reenvio igual/menor nunca duplica nem reduz.
+    const send2 = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: ana.character.id, amount: 7 },
+    });
+    assert.equal(send2.json.community.total, 7);
+    const send3 = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: ana.character.id, amount: 2 },
+    });
+    assert.equal(send3.json.community.your_amount, 7);
+    // Teto por personagem/semana aplicado.
+    const send4 = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: ana.token, body: { character_id: ana.character.id, amount: 99999 },
+    });
+    assert.equal(send4.json.community.your_amount, cap);
+    assert.equal(send4.json.community.total, cap);
+    // Segundo treinador soma ao objetivo global real.
+    const send5 = await req(ctx.base, 'POST', '/api/community/contribute', {
+      token: bob.token, body: { character_id: bob.character.id, amount: 3 },
+    });
+    assert.equal(send5.json.community.total, cap + 3);
+    assert.equal(send5.json.community.contributors, 2);
+    const st2 = await req(ctx.base, 'GET', '/api/status');
+    assert.equal(st2.json.community.total, cap + 3);
   } finally { await ctx.close(); }
 });

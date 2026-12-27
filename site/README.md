@@ -1,4 +1,4 @@
-# Página oficial do Typemon Online (0.30.0)
+# Página oficial do Typemon Online (0.31.0)
 
 Landing estática pronta para hospedar (sem build, sem dependências):
 `index.html` + `privacidade.html` + `termos.html` + `styles.css` +

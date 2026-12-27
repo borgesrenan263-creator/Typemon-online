@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.30.0';
+const VERSION = '0.31.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -4002,6 +4002,52 @@ function createApp(config) {
   }
 
 
+  // 0.31.0 Beta Público Vivo + Comunidade: evento semanal determinístico
+  // (espelha community_system.gd) + objetivo global real agregado das
+  // contribuições de personagens reais. Envio idempotente: guarda o
+  // máximo por personagem/semana com teto; reenviar nunca duplica.
+  const COMMUNITY_EVENTS = [
+    { id: 'festival_capturas', name: 'Festival das Capturas', metric: 'capturas', unit: 'capturas', personal_goal: 10, goal: 500, cap: 50 },
+    { id: 'mutirao_vitorias', name: 'Mutirão de Vitórias', metric: 'vitorias', unit: 'vitórias', personal_goal: 15, goal: 750, cap: 60 },
+    { id: 'semana_exploracao', name: 'Semana da Exploração', metric: 'batalhas', unit: 'batalhas de exploração', personal_goal: 20, goal: 1000, cap: 80 },
+    { id: 'colheita_prisma', name: 'Colheita Prisma', metric: 'drops', unit: 'recompensas recolhidas', personal_goal: 8, goal: 400, cap: 40 },
+  ];
+
+  function isoWeek(now = new Date()) {
+    const day = (now.getUTCDay() + 6) % 7; // segunda=0
+    const thursday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - day + 3));
+    const yearStart = Date.UTC(thursday.getUTCFullYear(), 0, 1);
+    const week = Math.floor((thursday - yearStart) / 604800000) + 1;
+    return { weekKey: thursday.getUTCFullYear() + '-W' + String(week).padStart(2, '0'),
+      number: thursday.getUTCFullYear() * 53 + week };
+  }
+
+  async function communityStatus(characterId = null) {
+    const { weekKey, number } = isoWeek();
+    const event = COMMUNITY_EVENTS[Math.abs(number) % COMMUNITY_EVENTS.length];
+    const next = COMMUNITY_EVENTS[(Math.abs(number) + 1) % COMMUNITY_EVENTS.length];
+    let total = 0; let contributors = 0; let yourAmount = 0;
+    try {
+      const agg = await db.get(`SELECT COALESCE(SUM(amount), 0) AS total,
+        COUNT(*) AS contributors FROM community_contributions
+        WHERE week_key = ? AND amount > 0`, [weekKey]);
+      total = Number(agg.total) || 0;
+      contributors = Number(agg.contributors) || 0;
+      if (characterId) {
+        const mine = await db.get(`SELECT amount FROM community_contributions
+          WHERE character_id = ? AND week_key = ?`, [characterId, weekKey]);
+        yourAmount = mine ? Number(mine.amount) || 0 : 0;
+      }
+    } catch { /* tabela nova em deploy antigo: total honesto a zero */ }
+    return { event_id: event.id, event_name: event.name, metric: event.metric,
+      unit: event.unit, week_key: weekKey, personal_goal: event.personal_goal,
+      goal: event.goal, cap_per_character: event.cap, total, contributors,
+      your_amount: yourAmount, goal_reached: total >= event.goal,
+      next_event_id: next.id, next_event_name: next.name,
+      no_fomo: true, idempotent: true,
+      note: 'Objetivo global real: soma das contribuições enviadas por personagens reais esta semana (teto por personagem, reenvio não duplica). Sem jogadores fictícios nem dinheiro real.' };
+  }
+
   // ---------- roteamento ----------
 
   async function route(req, url, body, ip) {
@@ -4016,6 +4062,7 @@ function createApp(config) {
         const cutoff = new Date(Date.now() - ((config.limits && config.limits.presenceTtlSeconds) || 90) * 1000).toISOString();
         online = (await db.get('SELECT COUNT(*) AS n FROM presence WHERE last_seen_at > ?', [cutoff])).n;
       } catch { online = 0; }
+      const community = await communityStatus();
       return { status: 200, body: {
         status: config.maintenanceMode ? 'maintenance' : 'ok',
         version: VERSION, time: nowIso(),
@@ -4085,6 +4132,8 @@ function createApp(config) {
           accessibility_audit: true, empty_error_states: true,
           payments_enabled: false,
           note: 'Jornada de estreia de 8 marcos a partir do progresso real, tutorial pulável, retenção sem FOMO e auditoria uma-mão/acessibilidade. Sem dinheiro real.' },
+        // 0.31.0 comunidade viva: evento da semana + objetivo global real.
+        community,
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4098,7 +4147,8 @@ function createApp(config) {
           'rota_viva_semanal', 'conteudo_vivo_sem_fomo', 'topidle_pronto',
           'mundo_habitado_presenca_mapa', 'convites_pvp_troca_mapa',
           'chat_contextual_baloes',
-          'public_beta_1_0', 'jornada_estreia', 'auditoria_acessibilidade'],
+          'public_beta_1_0', 'jornada_estreia', 'auditoria_acessibilidade',
+          'comunidade_viva', 'evento_comunitario_semanal', 'objetivo_global'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }
@@ -4123,6 +4173,45 @@ function createApp(config) {
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
         servers: config.servers.map((srv) => srv.id === config.serverId
           ? { ...srv, status: 'online', online } : { ...srv, online: null }) } };
+    }
+
+    // 0.31.0 comunidade: leitura pública do objetivo global e envio
+    // autenticado idempotente (máximo por personagem/semana, com teto).
+    if (method === 'GET' && url.pathname === '/api/community') {
+      return { status: 200, body: { community: await communityStatus() } };
+    }
+    if (method === 'POST' && url.pathname === '/api/community/contribute') {
+      if (config.maintenanceMode) {
+        throw new ApiError(503, 'maintenance',
+          'Servidor Galático em manutenção. O modo local continua disponível; tente de novo daqui a pouco.');
+      }
+      const { user } = await authenticate(req);
+      requireObject(body);
+      const character = await ownedCharacter(user.id, String(body.character_id || ''));
+      const amountRaw = Number(body.amount);
+      if (!Number.isFinite(amountRaw) || amountRaw < 0) {
+        throw new ApiError(422, 'invalid_amount', 'Contribuição inválida.');
+      }
+      const { weekKey, number } = isoWeek();
+      const event = COMMUNITY_EVENTS[Math.abs(number) % COMMUNITY_EVENTS.length];
+      const amount = Math.min(Math.floor(amountRaw), event.cap);
+      const existing = await db.get(`SELECT amount FROM community_contributions
+        WHERE character_id = ? AND week_key = ?`, [character.id, weekKey]);
+      const stored = Math.max(existing ? Number(existing.amount) || 0 : 0, amount);
+      if (existing) {
+        await db.run(`UPDATE community_contributions SET amount = ?,
+          event_id = ?, updated_at = ? WHERE character_id = ? AND week_key = ?`,
+          [stored, event.id, nowIso(), character.id, weekKey]);
+      } else {
+        await db.run(`INSERT INTO community_contributions
+          (character_id, week_key, event_id, amount, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+          [character.id, weekKey, event.id, stored, nowIso(), nowIso()]);
+      }
+      await audit('user', user.id, 'community.contribute', 'character',
+        character.id, { week_key: weekKey, event_id: event.id, amount: stored }, ip);
+      return { status: 200, body: { community: await communityStatus(character.id),
+        duplicate_safe: true } };
     }
 
     // Alias sem prefixo: /supremes == /api/supremes (idem entitlements/payments).

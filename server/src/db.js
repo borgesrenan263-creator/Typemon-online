@@ -600,6 +600,19 @@ CREATE TABLE IF NOT EXISTS topidle_vote_events (
 );
 CREATE INDEX IF NOT EXISTS idx_topidle_user ON topidle_vote_events (user_id, created_at);
 
+-- 0.31.0 Comunidade viva: contribuição semanal por personagem para o
+-- objetivo global (máximo guardado, envio idempotente, teto no app).
+CREATE TABLE IF NOT EXISTS community_contributions (
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  week_key     TEXT NOT NULL,
+  event_id     TEXT NOT NULL,
+  amount       INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (character_id, week_key)
+);
+CREATE INDEX IF NOT EXISTS idx_community_week ON community_contributions (week_key);
+
 CREATE TABLE IF NOT EXISTS local_imports (
   character_id TEXT PRIMARY KEY REFERENCES characters (id) ON DELETE CASCADE,
   user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,

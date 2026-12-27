@@ -1,11 +1,11 @@
-// Página oficial do Typemon Online (0.30.0): liga botões só ao que
+// Página oficial do Typemon Online (0.31.0): liga botões só ao que
 // estiver configurado em config.js; estado do servidor via /api/status
 // com fallback /health (servidor antigo) e retry de cold start.
 // Sem rastreio, sem cookies, sem segredos.
 (function () {
   "use strict";
   var cfg = window.TYPEMON_CONFIG || {};
-  var CLIENT_VERSION = "0.30.0";
+  var CLIENT_VERSION = "0.31.0";
 
   function wire(id, url, disabledText) {
     var el = document.getElementById(id);
@@ -86,6 +86,14 @@
     if (statusText && data.public_beta && data.public_beta.journey) {
       statusText.textContent += " ✦ 1.0-beta: jornada de estreia de " +
         "8 marcos, tutorial pulável e auditoria de acessibilidade.";
+    }
+    if (statusText && data.community && data.community.event_name) {
+      statusText.textContent += " 🎉 Comunidade viva: " +
+        data.community.event_name + " — objetivo global " +
+        (data.community.total || 0) + "/" + (data.community.goal || 0) +
+        " " + (data.community.unit || "") + " (" +
+        (data.community.contributors || 0) +
+        " treinador(es) reais, sem FOMO).";
     }
     if (statusText && data.world_presence && data.world_presence.positions) {
       statusText.textContent += " 👥 Mundo habitado: treinadores reais " +

@@ -76,7 +76,7 @@ test('0.23 TopIdle: voto válido paga uma vez, duplicado 409, teste não paga', 
   t.after(() => ctx.close());
 
   const health = await req(ctx.base, 'GET', '/health');
-  assert.equal(health.json.version, '0.30.0');
+  assert.equal(health.json.version, '0.31.0');
   assert.equal(health.json.payments_enabled, false);
 
   const reg = await req(ctx.base, 'POST', '/api/auth/register', {
