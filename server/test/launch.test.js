@@ -62,7 +62,7 @@ test('0.24 status público honesto + headers de segurança', async () => {
   try {
     const st = await req(ctx.base, 'GET', '/api/status');
     assert.equal(st.status, 200);
-    assert.equal(st.json.version, '0.27.0');
+    assert.equal(st.json.version, '0.28.0');
     assert.equal(st.json.payments_enabled, false);
     assert.equal(st.json.maintenance, false);
     assert.equal(st.json.public_site_url, null); // sem URL inventada
@@ -83,12 +83,22 @@ test('0.24 status público honesto + headers de segurança', async () => {
     assert.equal(st.json.topidle.reward.virtual_only, true);
     assert.match(st.json.topidle.vote_note, /bónus/);
     assert.ok(st.json.features.includes('social_polish_confirmacao_2_toques'));
+    // 0.28.0 conteúdo vivo: Rota Viva determinística, sem FOMO/segredos.
+    assert.equal(st.json.live_content.rota_viva, true);
+    assert.equal(st.json.live_content.no_fomo, true);
+    assert.match(st.json.live_content.week_key, /^\d{4}-W\d{2}$/);
+    assert.ok(['floresta', 'praia', 'caverna', 'vulcao', 'neve', 'ceu']
+      .includes(st.json.live_content.biome));
+    assert.ok(st.json.live_content.route_name.startsWith('Rota '));
+    assert.notEqual(st.json.live_content.next_biome, st.json.live_content.biome);
+    assert.ok(st.json.features.includes('rota_viva_semanal'));
+    assert.ok(st.json.features.includes('topidle_pronto'));
     assert.ok(!JSON.stringify(st.json).includes('WEBHOOK_SECRET'));
     assert.equal(st.headers.get('x-content-type-options'), 'nosniff');
     assert.match(st.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(st.headers.get('permissions-policy'), /payment=\(\)/);
     const health = await req(ctx.base, 'GET', '/health');
-    assert.equal(health.json.version, '0.27.0');
+    assert.equal(health.json.version, '0.28.0');
     assert.ok(health.json.uptime_seconds >= 0);
     assert.equal(health.json.min_client_version, '0.21.0');
   } finally { await ctx.close(); }

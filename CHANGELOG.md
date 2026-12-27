@@ -4,6 +4,22 @@ Formato inspirado em Keep a Changelog. Versões do cliente Godot e do
 backend avançam juntas; o save é sempre aditivo (instala por cima sem
 perder progresso). Sem dinheiro real em nenhuma versão.
 
+## [0.28.0] — Conteúdo Vivo + Lançamento TopIdle Pronto
+- Live verificado só leitura: 18:30 ainda **0.26.0** após push 0.27.0
+  `051d3d1`; 18:37 já **0.27.0** (`/health`+`/api/status` 200, Postgres,
+  captura oficial, social, prémio TopIdle, pagamentos desativados) —
+  redeploy entrou atrasado (~18:31). Diagnóstico autoDeploy em
+  `docs/conteudo-vivo-topidle-0.28.md`.
+- **Rota Viva Prisma semanal** no cliente: bioma em destaque rotativo
+  (6 biomas), NPC guia original com presente, 3 missões calmas,
+  coleção permanente do bioma e diário de campo — sem FOMO (entrega
+  automática na virada). Save v18 aditivo.
+- `/api/status` com `live_content` (rota da semana) e features
+  `rota_viva_semanal`/`conteudo_vivo_sem_fomo`/`topidle_pronto`;
+  prontidão de lançamento (8 itens) no jogo; kit `docs/topidle-0.28/`
+  pronto a cadastrar; site anuncia a rota da semana. Sem
+  cadastrar/pagar/segredos.
+
 ## [0.27.0] — Lançamento TopIdle + Online Social Polish
 - Live verificado só leitura: 18:07 ainda **0.25.0** após push 0.26.0
   `2ca5753`; 18:10–18:12 já **0.26.0** (`/health`+`/api/status` 200,

@@ -7,7 +7,7 @@ biomas vivos, captura e evolui **180 espécies** em 60 famílias, vence
 ginásios e a Torre Prisma, e joga online no servidor **Galático**.
 
 🌌 **Backend oficial LIVE:** https://typemon-online-server.onrender.com
-(`GET /health` · `GET /api/status` live **0.26.0** verificado a 2026-12-27 18:12 WET; 0.27.0 após o próximo push+redeploy)
+(`GET /health` · `GET /api/status` live **0.27.0** verificado a 2026-12-27 18:37 WET; 0.28.0 após o próximo push+redeploy)
 
 > **Sem dinheiro real.** Prismas são moeda virtual do jogo; compras,
 > vendas e pagamentos reais estão desativados. Arte, código, nomes e
@@ -27,7 +27,9 @@ ginásios e a Torre Prisma, e joga online no servidor **Galático**.
   Caverna e Neve, com POIs, segredos, clima, dia/noite e NPCs.
 - **Progressão:** história com 6 ginásios e Campeã Prisma, missões
   diárias/semanais, Temporada Prisma mensal, Torre de 20 andares,
-  objetivos semanais, conquistas e coleções — **retenção sem FOMO**
+  objetivos semanais, conquistas, coleções e **Rota Viva Prisma semanal**
+  (bioma em destaque, NPC guia, missões calmas, coleção permanente e
+  diário de campo) — **retenção sem FOMO**
   (recompensas completas são entregues automaticamente na virada).
 - **Online Galático:** contas, presença por bioma, chat moderado com
   frases rápidas, PvP amigável, trocas com dupla confirmação, Market e
@@ -90,13 +92,14 @@ só no painel do provedor.
 3. Preencher no painel: `DATABASE_URL` (Neon) e guardar o
    `ADMIN_TOKEN` gerado num gestor de senhas. `PUBLIC_SITE_URL` e
    `ALLOWED_ORIGINS` quando o endereço oficial do site existir.
-4. Confirmar `GET /health` → `version: 0.27.0` e `GET /api/status` → 200,
+4. Confirmar `GET /health` → `version: 0.28.0` e `GET /api/status` → 200
+   com `live_content.rota_viva`,
    `payments_enabled: false`, `database: postgres`.
 5. Pushes para `main` redeployam automaticamente no Render.
 
 Guia completo e runbook: `docs/hospedagem-render.md` e
 `docs/lancamento-online-0.24.md`. Checklist TopIdle:
-`docs/topidle-0.27/checklist-lancamento.md`.
+`docs/topidle-0.28/checklist-lancamento.md`.
 
 > O plano grátis do Render dorme após ~15 min sem uso; o primeiro
 > pedido pode demorar ~1 min a acordar o serviço.
@@ -111,9 +114,10 @@ Guia completo e runbook: `docs/hospedagem-render.md` e
   onboarding, README/site em SVG (push só-texto sem imagens quebradas),
   `autoDeploy` explícito no Blueprint
 - ✅ **0.27.0** — lançamento TopIdle (kit final, URL oficial, checklist)
+- ✅ **0.28.0** — conteúdo vivo (Rota Viva semanal sem FOMO) + TopIdle pronto
   + social polish (presença/chat/PvP/trocas/Market/notificações,
   confirmação 2 toques, fetch por página); live 0.26.0 validado
-- ⏳ Push+redeploy Render 0.27.0 → validação 2 aparelhos
+- ⏳ Push+redeploy Render 0.28.0 → cadastro TopIdle → validação 2 aparelhos
 - ⏳ Site público/domínio + cadastro TopIdle + voto de teste (webhook pronto)
 - ⏳ Guildas/ranked online reais, novas famílias/biomas sazonais
 - ⏳ Play Store (conta de desenvolvedor e keystore de release do autor)

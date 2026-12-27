@@ -8,7 +8,7 @@ const entitlements = require('./entitlements');
 const catalog = require('./catalog');
 const crypto = require('node:crypto');
 
-const VERSION = '0.27.0';
+const VERSION = '0.28.0';
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{3,24}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -4021,6 +4021,31 @@ function createApp(config) {
           notifications: true,
           note: 'Presença/chat/PvP/trocas/Market reais entre jogadores; nenhum jogador fictício.',
         },
+        // 0.28.0 conteúdo vivo: rota da semana determinística (espelha
+        // o cliente; sem FOMO, recompensas só no cliente/save local).
+        live_content: (() => {
+          const rotas = [
+            ['floresta', 'Floresta Prisma', 'Rota das Clareiras Cantantes'],
+            ['praia', 'Praia Prisma', 'Rota da Maré de Pérolas'],
+            ['caverna', 'Caverna Prisma', 'Rota dos Ecos de Cristal'],
+            ['vulcao', 'Vulcão Prisma', 'Rota da Cinza Dourada'],
+            ['neve', 'Vale Nevado Prisma', 'Rota da Aurora Silenciosa'],
+            ['ceu', 'Ilhas do Céu Prisma', 'Rota das Cartas ao Vento']];
+          const d = new Date();
+          const day = (d.getUTCDay() + 6) % 7; // segunda=0
+          const thursday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + 3));
+          const yearStart = Date.UTC(thursday.getUTCFullYear(), 0, 1);
+          const week = Math.floor((thursday - yearStart) / 604800000) + 1;
+          const weekKey = thursday.getUTCFullYear() + '-W' + String(week).padStart(2, '0');
+          const n = thursday.getUTCFullYear() * 53 + week;
+          const rota = rotas[Math.abs(n) % rotas.length];
+          const next = rotas[(Math.abs(n) + 1) % rotas.length];
+          return { rota_viva: true, week_key: weekKey, biome: rota[0],
+            biome_name: rota[1], route_name: rota[2],
+            next_biome: next[0], next_route_name: next[2],
+            no_fomo: true,
+            note: 'Um bioma em destaque por semana com NPC guia, missões calmas, coleção permanente e diário de campo; recompensas completas são entregues automaticamente na virada.' };
+        })(),
         capture: { official_encounters: true,
           note: 'Online: espécie/rank/shiny e cada tentativa de captura são rolados pelo servidor. Offline: captura local não verificada.' },
         // 0.26.0 compatibilidade: cliente compara version/min_client_version
@@ -4030,7 +4055,8 @@ function createApp(config) {
           'trocas_dupla_confirmacao', 'market_escrow', 'leilao',
           'captura_oficial', 'supremos_serial_global', 'notificacoes',
           'rgpd_export_delete', 'topidle_webhook',
-          'social_polish_confirmacao_2_toques', 'topidle_kit_final'],
+          'social_polish_confirmacao_2_toques', 'topidle_kit_final',
+          'rota_viva_semanal', 'conteudo_vivo_sem_fomo', 'topidle_pronto'],
         cold_start_note: 'Plano grátis do Render dorme após ~15 min; o primeiro pedido pode demorar até ~1 min.',
       } };
     }

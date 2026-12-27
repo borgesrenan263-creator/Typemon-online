@@ -1,4 +1,4 @@
-# Typemon Online — Backend 0.27.0
+# Typemon Online — Backend 0.28.0
 
 Servidor de contas e dados do Typemon Online: cadastro/login com usuário ou
 e-mail + senha, token de sessão por login, personagens separados por conta,
@@ -24,13 +24,14 @@ de Catchboll** (idempotente, máx. 20/encontro), Supremo com serial
 atómico na captura, fallback local honesto no cliente, `GET /api/status`
 público, `GET /api/admin/metrics` só admin, `MAINTENANCE_MODE`,
 headers/rate-limit reforçados e página oficial estática em `site/`.
-Guia/runbook: `docs/lancamento-online-0.24.md`. Na **0.27.0**
+Guia/runbook: `docs/lancamento-online-0.24.md`. Na **0.28.0**
 (lançamento TopIdle + social polish): backend oficial LIVE em
 https://typemon-online-server.onrender.com (live 0.26.0 verificado
-2026-12-27; 0.27.0 após push+redeploy), `GET /api/status` expõe
+2026-12-27 18:37 WET; 0.28.0 após push+redeploy), `GET /api/status` expõe
 `social` (limites públicos de presença/chat/PvP/trocas/Market) e
-`topidle.reward` (prémio virtual), kit final em `docs/topidle-0.27/`
-e diagnóstico autoDeploy em `docs/lancamento-topidle-social-0.27.md`.
+`topidle.reward` (prémio virtual) e `live_content` (Rota Viva da
+semana, sem FOMO), kit pronto em `docs/topidle-0.28/` e diagnóstico
+autoDeploy em `docs/conteudo-vivo-topidle-0.28.md`.
 
 - **Node.js 24** (`node:http`, `node:crypto`, `node:sqlite`) e uma única
   dependência externa, o driver `pg`, usada só quando há `DATABASE_URL`.
