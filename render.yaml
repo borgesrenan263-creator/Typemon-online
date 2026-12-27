@@ -1,0 +1,33 @@
+# Blueprint do Render — Typemon Online (backend)
+# Guia completo em português: docs/hospedagem-render.md
+#
+# Sem segredos neste ficheiro: DATABASE_URL e ADMIN_TOKEN são pedidos pelo
+# Render no momento do deploy (sync: false) e ficam só no painel do Render.
+services:
+  - type: web
+    name: typemon-online-server
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+      # Postgres persistente (ex.: Neon Free). Colar a connection string
+      # completa, com ?sslmode=require. NUNCA commitar este valor.
+      - key: DATABASE_URL
+        sync: false
+      # Token de administração (endpoints /api/admin/*). O Render gera um
+      # valor forte; copie-o do painel para uso próprio e não o partilhe.
+      - key: ADMIN_TOKEN
+        generateValue: true
+      # Opcional: origens web permitidas, separadas por vírgulas.
+      # Vazio = aberto ('*'), ok para a app móvel (auth por Bearer token).
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: TYPEMON_SERVER_NAME
+        value: Galático

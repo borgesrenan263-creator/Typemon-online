@@ -1,0 +1,17 @@
+{
+  "description": "Backend do Typemon Online: contas, personagens, inventário, carteira, prêmios, banimentos, auditoria, supremos limitados, leilão com escrow (Prismas virtuais) e entitlements VIP/Fundador (pagamentos reais desativados). SQLite local/dev; Postgres via DATABASE_URL em produção (Render).",
+  "engines": {
+    "node": "24.x"
+  },
+  "name": "typemon-online-server",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "type": "commonjs",
+  "version": "0.11.0",
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}

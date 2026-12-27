@@ -1,0 +1,666 @@
+'use strict';
+
+/**
+ * Persistência do Typemon Online — dois adaptadores atrás da mesma
+ * interface async { get, all, run, transaction, ping, close }:
+ *
+ *  - SQLite (node:sqlite): desenvolvimento/local e testes. Ficheiro local.
+ *  - Postgres (driver `pg`, via DATABASE_URL): produção (Render + Neon ou
+ *    outro Postgres persistente). O filesystem do Render Free é efémero,
+ *    por isso SQLite em produção perderia os dados a cada restart/deploy.
+ *
+ * As queries do app.js são escritas em SQL comum aos dois motores
+ * (placeholders `?`, INSERT OR IGNORE, LIKE). O adaptador Postgres traduz:
+ * `?` -> `$n`, INSERT OR IGNORE -> INSERT ... ON CONFLICT DO NOTHING,
+ * LIKE -> ILIKE (case-insensitive como no SQLite). Comparações de
+ * username/email/nome usam lower(...) nos dois motores, com índices únicos
+ * equivalentes (COLLATE NOCASE no SQLite, lower() no Postgres).
+ *
+ * Transações: o contexto da transação viaja por AsyncLocalStorage, para os
+ * helpers (audit, carteira, ...) chamados dentro de db.transaction(...)
+ * usarem a mesma ligação. Transações aninhadas juntam-se à exterior.
+ * No Postgres cada transação toma pg_advisory_xact_lock: serializa
+ * escritas transacionais mesmo com mais de uma instância (serial do
+ * Fundador, claimed_count dos supremos, escrow do leilão).
+ * O app.js também serializa os pedidos HTTP (ver app.js), preservando a
+ * semântica original do código síncrono SQLite.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { AsyncLocalStorage } = require('node:async_hooks');
+
+// node:sqlite ainda emite ExperimentalWarning no Node 24; silencia só esse aviso.
+const originalEmitWarning = process.emitWarning;
+process.emitWarning = function emitWarning(warning, ...args) {
+  const text = typeof warning === 'string' ? warning : (warning && warning.message) || '';
+  if (/SQLite is an experimental feature/i.test(text)) return undefined;
+  return originalEmitWarning.call(this, warning, ...args);
+};
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} finally {
+  process.emitWarning = originalEmitWarning;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL COLLATE NOCASE,
+  email         TEXT NOT NULL COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  last_login_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users (username);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);
+
+CREATE TABLE IF NOT EXISTS characters (
+  id             TEXT PRIMARY KEY,
+  user_id        TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  name           TEXT NOT NULL COLLATE NOCASE,
+  server_id      TEXT NOT NULL DEFAULT 'galatico',
+  save_state_json TEXT NOT NULL DEFAULT '{}',
+  save_version   INTEGER NOT NULL DEFAULT 1,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_characters_user ON characters (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_name ON characters (user_id, name);
+
+CREATE TABLE IF NOT EXISTS typemon_instances (
+  id           TEXT PRIMARY KEY,
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  species_id   TEXT NOT NULL,
+  nickname     TEXT,
+  level        INTEGER NOT NULL DEFAULT 1 CHECK (level >= 1 AND level <= 100),
+  xp           INTEGER NOT NULL DEFAULT 0 CHECK (xp >= 0),
+  shiny        INTEGER NOT NULL DEFAULT 0 CHECK (shiny IN (0, 1)),
+  data_json    TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_typemon_character ON typemon_instances (character_id);
+
+CREATE TABLE IF NOT EXISTS inventory (
+  character_id TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  item_id      TEXT NOT NULL,
+  quantity     INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (character_id, item_id)
+);
+
+-- Livro-razão da carteira: saldo é sempre a soma dos lançamentos (nunca editado direto).
+CREATE TABLE IF NOT EXISTS wallet_ledger (
+  id              TEXT PRIMARY KEY,
+  character_id    TEXT NOT NULL REFERENCES characters (id) ON DELETE CASCADE,
+  currency        TEXT NOT NULL DEFAULT 'prismas',
+  amount          INTEGER NOT NULL CHECK (amount <> 0),
+  balance_after   INTEGER NOT NULL CHECK (balance_after >= 0),
+  reason          TEXT NOT NULL DEFAULT 'adjustment',
+  idempotency_key TEXT,
+  created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_character ON wallet_ledger (character_id, currency, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_idempotency
+  ON wallet_ledger (character_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- Só o hash SHA-256 do token é guardado; o token em si nunca toca o disco.
+CREATE TABLE IF NOT EXISTS sessions (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  token_hash  TEXT NOT NULL UNIQUE,
+  created_at  TEXT NOT NULL,
+  expires_at  TEXT NOT NULL,
+  revoked_at  TEXT,
+  last_seen_at TEXT,
+  ip          TEXT,
+  user_agent  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS bans (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  reason     TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bans_user ON bans (user_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS flags (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  flag_type    TEXT NOT NULL,
+  severity     TEXT NOT NULL DEFAULT 'low' CHECK (severity IN ('low', 'medium', 'high')),
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_by   TEXT NOT NULL DEFAULT 'system',
+  created_at   TEXT NOT NULL,
+  resolved_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_flags_user ON flags (user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS rewards (
+  id                   TEXT PRIMARY KEY,
+  user_id              TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  reward_type          TEXT NOT NULL CHECK (reward_type IN ('currency', 'item')),
+  currency             TEXT,
+  amount               INTEGER,
+  item_id              TEXT,
+  quantity             INTEGER,
+  reason               TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'revoked')),
+  created_by           TEXT NOT NULL DEFAULT 'admin',
+  created_at           TEXT NOT NULL,
+  claimed_at           TEXT,
+  claimed_character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  idempotency_key      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rewards_user ON rewards (user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rewards_idempotency
+  ON rewards (idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  id           TEXT PRIMARY KEY,
+  actor_type   TEXT NOT NULL CHECK (actor_type IN ('user', 'admin', 'system')),
+  actor_id     TEXT,
+  action       TEXT NOT NULL,
+  target_type  TEXT,
+  target_id    TEXT,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  ip           TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events (created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_events (target_type, target_id);
+
+-- Respostas guardadas para repetir pedidos com a mesma chave sem duplicar efeitos.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  user_id       TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  scope         TEXT NOT NULL,
+  key           TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at    TEXT NOT NULL,
+  PRIMARY KEY (user_id, scope, key)
+);
+
+-- ===== 0.9.0: supremos limitados + leilão com escrow (Prismas virtuais) =====
+-- Migração idempotente: CREATE ... IF NOT EXISTS sobre bancos 0.8 existentes.
+
+-- Uma linha por variante rara; claimed_count nunca passa supply_limit
+-- (CHECK + UPDATE condicional dentro de BEGIN IMMEDIATE no claim).
+CREATE TABLE IF NOT EXISTS supreme_registry (
+  variant_key   TEXT PRIMARY KEY,
+  species_id    TEXT NOT NULL,
+  tier          TEXT NOT NULL,
+  class_name    TEXT NOT NULL,
+  rank          TEXT NOT NULL,
+  shiny         INTEGER NOT NULL DEFAULT 0 CHECK (shiny IN (0, 1)),
+  supply_limit  INTEGER NOT NULL CHECK (supply_limit > 0),
+  claimed_count INTEGER NOT NULL DEFAULT 0
+                CHECK (claimed_count >= 0 AND claimed_count <= supply_limit),
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_supreme_registry_species
+  ON supreme_registry (species_id, tier);
+
+-- Exemplar concreto (#serial/supply_limit). instance_key é a chave de
+-- idempotência do claim: repetir o claim devolve o mesmo exemplar.
+CREATE TABLE IF NOT EXISTS supreme_instances (
+  id                 TEXT PRIMARY KEY,
+  instance_key       TEXT NOT NULL UNIQUE,
+  variant_key        TEXT NOT NULL REFERENCES supreme_registry (variant_key),
+  serial             INTEGER NOT NULL CHECK (serial >= 1),
+  owner_user_id      TEXT NOT NULL REFERENCES users (id),
+  owner_character_id TEXT NOT NULL REFERENCES characters (id),
+  species_id         TEXT NOT NULL,
+  tier               TEXT NOT NULL,
+  class_name         TEXT NOT NULL,
+  rank               TEXT NOT NULL,
+  shiny              INTEGER NOT NULL DEFAULT 0 CHECK (shiny IN (0, 1)),
+  status             TEXT NOT NULL DEFAULT 'owned' CHECK (status IN ('owned', 'listed')),
+  specs_json         TEXT NOT NULL DEFAULT '{}',
+  history_json       TEXT NOT NULL DEFAULT '[]',
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  UNIQUE (variant_key, serial)
+);
+CREATE INDEX IF NOT EXISTS idx_supreme_instances_owner
+  ON supreme_instances (owner_user_id, owner_character_id);
+CREATE INDEX IF NOT EXISTS idx_supreme_instances_variant
+  ON supreme_instances (variant_key, serial);
+
+CREATE TABLE IF NOT EXISTS auctions (
+  id                        TEXT PRIMARY KEY,
+  seller_user_id            TEXT NOT NULL REFERENCES users (id),
+  seller_character_id       TEXT NOT NULL REFERENCES characters (id),
+  asset_type                TEXT NOT NULL CHECK (asset_type IN ('supreme', 'typemon', 'item')),
+  supreme_instance_id       TEXT REFERENCES supreme_instances (id),
+  typemon_id                TEXT REFERENCES typemon_instances (id),
+  item_id                   TEXT,
+  quantity                  INTEGER CHECK (quantity IS NULL OR quantity > 0),
+  snapshot_json             TEXT NOT NULL DEFAULT '{}',
+  currency                  TEXT NOT NULL DEFAULT 'prismas',
+  starting_price            INTEGER NOT NULL CHECK (starting_price > 0),
+  current_price             INTEGER CHECK (current_price IS NULL OR current_price > 0),
+  buy_now_price             INTEGER CHECK (buy_now_price IS NULL OR buy_now_price > 0),
+  status                    TEXT NOT NULL DEFAULT 'active'
+                            CHECK (status IN ('active', 'sold', 'cancelled', 'expired')),
+  highest_bid_id            TEXT,
+  highest_bidder_user_id    TEXT REFERENCES users (id),
+  highest_bidder_character_id TEXT REFERENCES characters (id),
+  winner_user_id            TEXT REFERENCES users (id),
+  winner_character_id       TEXT REFERENCES characters (id),
+  final_price               INTEGER,
+  fee_amount                INTEGER,
+  seller_proceeds           INTEGER,
+  idempotency_key           TEXT,
+  buy_now_idempotency_key   TEXT,
+  starts_at                 TEXT NOT NULL,
+  ends_at                   TEXT NOT NULL,
+  settled_at                TEXT,
+  created_at                TEXT NOT NULL,
+  updated_at                TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auctions_status_ends ON auctions (status, ends_at);
+CREATE INDEX IF NOT EXISTS idx_auctions_seller ON auctions (seller_user_id, status);
+-- Um ativo só pode estar num leilão ativo de cada vez.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auctions_active_supreme
+  ON auctions (supreme_instance_id)
+  WHERE status = 'active' AND supreme_instance_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auctions_active_typemon
+  ON auctions (typemon_id)
+  WHERE status = 'active' AND typemon_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auctions_create_idempotency
+  ON auctions (seller_character_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+-- Lance com escrow: o valor sai da carteira ao licitar (wallet_ledger
+-- 'auction_escrow'), volta ao ser ultrapassado ('auction_refund') e, se
+-- vencer, é a fonte do pagamento ao vendedor (sem novo débito).
+CREATE TABLE IF NOT EXISTS auction_bids (
+  id                  TEXT PRIMARY KEY,
+  auction_id          TEXT NOT NULL REFERENCES auctions (id),
+  bidder_user_id      TEXT NOT NULL REFERENCES users (id),
+  bidder_character_id TEXT NOT NULL REFERENCES characters (id),
+  amount              INTEGER NOT NULL CHECK (amount > 0),
+  bid_type            TEXT NOT NULL DEFAULT 'bid' CHECK (bid_type IN ('bid', 'buy_now')),
+  status              TEXT NOT NULL DEFAULT 'active'
+                      CHECK (status IN ('active', 'outbid', 'won', 'refunded')),
+  escrow_amount       INTEGER NOT NULL DEFAULT 0 CHECK (escrow_amount >= 0),
+  idempotency_key     TEXT,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auction_bids_auction ON auction_bids (auction_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_auction_bids_bidder ON auction_bids (bidder_user_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auction_bids_idempotency
+  ON auction_bids (bidder_character_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS auction_history (
+  id            TEXT PRIMARY KEY,
+  auction_id    TEXT NOT NULL REFERENCES auctions (id),
+  actor_user_id TEXT REFERENCES users (id),
+  event_type    TEXT NOT NULL,
+  details_json  TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auction_history_auction
+  ON auction_history (auction_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_auction_history_actor
+  ON auction_history (actor_user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  type         TEXT NOT NULL,
+  message      TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  read_at      TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user
+  ON notifications (user_id, read_at, created_at);
+
+-- Taxa de leilão (5%) para a tesouraria do jogo. Moeda virtual apenas;
+-- nunca dinheiro real. idempotency_key impede taxa duplicada na liquidação.
+CREATE TABLE IF NOT EXISTS treasury_ledger (
+  id              TEXT PRIMARY KEY,
+  currency        TEXT NOT NULL DEFAULT 'prismas',
+  amount          INTEGER NOT NULL CHECK (amount > 0),
+  reason          TEXT NOT NULL DEFAULT 'auction_fee',
+  auction_id      TEXT REFERENCES auctions (id),
+  idempotency_key TEXT UNIQUE,
+  created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_treasury_created ON treasury_ledger (created_at);
+
+-- ===== 0.11.0: entitlements VIP + Pacote Fundador (pagamentos DESATIVADOS) =====
+-- Migração idempotente sobre bancos anteriores. Sem Pix/checkout/webhook
+-- real: concessões só por admin/teste/recompensa. Preços de catálogo são
+-- referência (src/entitlements.js); nenhum valor real entra nestas tabelas.
+-- VIP e Fundador são da CONTA (user_id); character_id é só contexto opcional
+-- da concessão (personagem em uso), nunca o dono do entitlement.
+
+-- Estado atual do VIP: uma linha por conta. Renovação acumula a partir de
+-- max(agora, expires_at) e atualiza esta linha; o histórico fica em
+-- entitlement_grants. status 'expired' é calculado na leitura/varredura.
+CREATE TABLE IF NOT EXISTS vip_entitlements (
+  id              TEXT PRIMARY KEY,
+  user_id         TEXT NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  character_id    TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  product_id      TEXT NOT NULL CHECK (product_id IN ('vip_7', 'vip_30')),
+  status          TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'expired', 'revoked')),
+  starts_at       TEXT NOT NULL,
+  expires_at      TEXT NOT NULL,
+  source          TEXT NOT NULL DEFAULT 'admin'
+                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+  external_ref    TEXT,
+  idempotency_key TEXT,
+  metadata_json   TEXT NOT NULL DEFAULT '{}',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vip_entitlements_status_expires
+  ON vip_entitlements (status, expires_at);
+
+-- Fundador: permanente (expires_at NULL), um por conta, serial sequencial
+-- único atribuído dentro de BEGIN IMMEDIATE (nunca reutilizado).
+CREATE TABLE IF NOT EXISTS founder_entitlements (
+  id              TEXT PRIMARY KEY,
+  user_id         TEXT NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+  character_id    TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  product_id      TEXT NOT NULL DEFAULT 'founder_pack'
+                  CHECK (product_id IN ('founder_pack')),
+  serial          INTEGER NOT NULL UNIQUE CHECK (serial >= 1),
+  status          TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'revoked')),
+  starts_at       TEXT NOT NULL,
+  expires_at      TEXT,
+  source          TEXT NOT NULL DEFAULT 'admin'
+                  CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+  external_ref    TEXT,
+  idempotency_key TEXT,
+  metadata_json   TEXT NOT NULL DEFAULT '{}',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+-- Livro de concessões (preparatório de "purchases"): uma linha por concessão
+-- efetiva. idempotency_key única global é a rede de idempotência da concessão;
+-- external_ref única (quando presente) reserva o id futuro do provedor.
+CREATE TABLE IF NOT EXISTS entitlement_grants (
+  id                   TEXT PRIMARY KEY,
+  user_id              TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  character_id         TEXT REFERENCES characters (id) ON DELETE SET NULL,
+  product_id           TEXT NOT NULL
+                       CHECK (product_id IN ('vip_7', 'vip_30', 'founder_pack')),
+  source               TEXT NOT NULL DEFAULT 'admin'
+                       CHECK (source IN ('test_code', 'admin', 'reward', 'future_provider')),
+  external_ref         TEXT,
+  idempotency_key      TEXT NOT NULL UNIQUE,
+  duration_days        INTEGER CHECK (duration_days IS NULL OR duration_days > 0),
+  resulting_expires_at TEXT,
+  founder_serial       INTEGER CHECK (founder_serial IS NULL OR founder_serial >= 1),
+  metadata_json        TEXT NOT NULL DEFAULT '{}',
+  created_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entitlement_grants_user
+  ON entitlement_grants (user_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entitlement_grants_external_ref
+  ON entitlement_grants (external_ref) WHERE external_ref IS NOT NULL;
+`;
+
+// Schema Postgres: mesmo desenho, sem COLLATE NOCASE (não existe no PG) e
+// com unicidade case-insensitive via índices sobre lower(...).
+const PG_SCHEMA = SCHEMA
+  .replace(/ COLLATE NOCASE/g, '')
+  .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users (username);',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users (lower(username));')
+  .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (lower(email));')
+  .replace('CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_name ON characters (user_id, name);',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_user_name ON characters (user_id, lower(name));');
+
+/** Traduz SQL comum (estilo SQLite) para Postgres. Exportado p/ testes. */
+function translateSqlForPostgres(sql) {
+  let out = String(sql);
+  let ignore = false;
+  if (/^\s*INSERT\s+OR\s+IGNORE\s+INTO/i.test(out)) {
+    out = out.replace(/^\s*INSERT\s+OR\s+IGNORE\s+INTO/i, 'INSERT INTO');
+    ignore = true;
+  }
+  out = out.replace(/\bLIKE\b/g, 'ILIKE');
+  let n = 0;
+  out = out.replace(/\?/g, () => `$${++n}`);
+  if (ignore) out = `${out.trimEnd()} ON CONFLICT DO NOTHING`;
+  return out;
+}
+
+/**
+ * Converte DATABASE_URL em config do driver pg, sem nunca a registar em log.
+ * SSL: respeita sslmode da URL (Neon usa sslmode=require); sem sslmode,
+ * hosts locais/internos vão sem SSL e hosts públicos com SSL.
+ * sslmode=verify-full valida o certificado; require só cifra (semântica libpq).
+ */
+function parseDatabaseUrl(databaseUrl) {
+  let url;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw new Error('DATABASE_URL inválida (não é um URL). Verifique o valor copiado do fornecedor Postgres.');
+  }
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new Error('DATABASE_URL deve começar por postgres:// ou postgresql://.');
+  }
+  const sslmode = (url.searchParams.get('sslmode') || '').toLowerCase();
+  const host = url.hostname;
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1'
+    || host.endsWith('.internal');
+  let ssl = false;
+  if (sslmode === 'verify-full' || sslmode === 'verify-ca') {
+    ssl = { rejectUnauthorized: true };
+  } else if (sslmode === 'require' || sslmode === 'prefer' || sslmode === 'allow') {
+    ssl = { rejectUnauthorized: false };
+  } else if (sslmode !== 'disable' && !isLocal) {
+    ssl = { rejectUnauthorized: false };
+  }
+  return {
+    host,
+    port: url.port ? Number(url.port) : 5432,
+    user: decodeURIComponent(url.username || ''),
+    password: decodeURIComponent(url.password || ''),
+    database: decodeURIComponent(url.pathname.replace(/^\//, '')),
+    ssl,
+  };
+}
+
+/** Remove credenciais de texto destinado a logs (URLs postgres, tokens). */
+function redactSecrets(text) {
+  return String(text == null ? '' : text)
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgres://[redigido]')
+    .replace(/(password|senha|token|secret)\s*[=:]\s*[^\s,;]+/gi, '$1=[redigido]');
+}
+
+class SqliteDb {
+  constructor(databasePath) {
+    this.kind = 'sqlite';
+    this.txContext = new AsyncLocalStorage();
+    if (databasePath !== ':memory:') {
+      fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+    }
+    this.raw = new DatabaseSync(databasePath);
+    this.raw.exec('PRAGMA journal_mode = WAL;');
+    this.raw.exec('PRAGMA foreign_keys = ON;');
+    this.raw.exec('PRAGMA busy_timeout = 5000;');
+    this.raw.exec(SCHEMA);
+    // 0.11.0: personagens antigos migram para o servidor Galático.
+    const characterCols = this.raw.prepare('PRAGMA table_info(characters)').all();
+    if (!characterCols.some((c) => c.name === 'server_id')) {
+      this.raw.exec("ALTER TABLE characters ADD COLUMN server_id TEXT NOT NULL DEFAULT 'galatico'");
+    }
+    this.raw.exec("UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''");
+  }
+
+  // Passthrough síncrono só para testes/ops locais (não usar no app.js).
+  prepare(sql) { return this.raw.prepare(sql); }
+
+  async init() { return this; }
+
+  async get(sql, params = []) {
+    return this.raw.prepare(sql).get(...params) || undefined;
+  }
+
+  async all(sql, params = []) {
+    return this.raw.prepare(sql).all(...params);
+  }
+
+  async run(sql, params = []) {
+    const result = this.raw.prepare(sql).run(...params);
+    return { changes: Number(result.changes) };
+  }
+
+  async transaction(fn) {
+    if (this.txContext.getStore()) return fn(); // junta-se à transação exterior
+    this.raw.exec('BEGIN IMMEDIATE');
+    try {
+      const result = await this.txContext.run(true, fn);
+      this.raw.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { this.raw.exec('ROLLBACK'); } catch { /* já sem transação */ }
+      throw err;
+    }
+  }
+
+  async ping() { this.raw.prepare('SELECT 1').get(); return true; }
+
+  async close() { try { this.raw.close(); } catch { /* já fechado */ } }
+}
+
+class PostgresDb {
+  constructor(databaseUrl) {
+    this.kind = 'postgres';
+    this.txContext = new AsyncLocalStorage();
+    // require preguiçoso: modo local/SQLite não precisa do driver instalado.
+    const { Pool, types } = require('pg');
+    // COUNT/SUM voltam como int8/numeric (string) no pg; o app espera Number.
+    types.setTypeParser(20, (value) => Number(value)); // int8
+    types.setTypeParser(1700, (value) => Number(value)); // numeric
+    this.pool = new Pool({
+      ...parseDatabaseUrl(databaseUrl),
+      max: 5,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      query_timeout: 15000,
+    });
+    // Erros de ligações idle não devem derrubar o processo nem vazar a URL.
+    this.pool.on('error', (err) => {
+      console.error(`[typemon-server] erro no pool Postgres: ${redactSecrets(err && err.message)}`);
+    });
+    this.ready = null;
+  }
+
+  async init() {
+    if (!this.ready) {
+      this.ready = (async () => {
+        await this.pool.query(PG_SCHEMA);
+        await this.pool.query(
+          "ALTER TABLE characters ADD COLUMN IF NOT EXISTS server_id TEXT NOT NULL DEFAULT 'galatico'",
+        );
+        await this.pool.query(
+          "UPDATE characters SET server_id = 'galatico' WHERE server_id IS NULL OR server_id = ''",
+        );
+        return this;
+      })();
+    }
+    return this.ready;
+  }
+
+  executor() {
+    return this.txContext.getStore() || this.pool;
+  }
+
+  async query(sql, params) {
+    try {
+      return await this.executor().query(translateSqlForPostgres(sql), params);
+    } catch (err) {
+      // 23505 = unique_violation. O app.js reconhece /UNIQUE constraint/i
+      // (mensagem do SQLite); normaliza sem perder o código original.
+      if (err && err.code === '23505') {
+        const wrapped = new Error(`UNIQUE constraint failed: ${err.constraint || 'unique'}`);
+        wrapped.code = err.code;
+        wrapped.constraint = err.constraint;
+        throw wrapped;
+      }
+      throw err;
+    }
+  }
+
+  async get(sql, params = []) {
+    const result = await this.query(sql, params);
+    return result.rows[0];
+  }
+
+  async all(sql, params = []) {
+    const result = await this.query(sql, params);
+    return result.rows;
+  }
+
+  async run(sql, params = []) {
+    const result = await this.query(sql, params);
+    return { changes: result.rowCount || 0 };
+  }
+
+  async transaction(fn) {
+    if (this.txContext.getStore()) return fn(); // junta-se à transação exterior
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serializa transações entre instâncias (serial Fundador, supremos, escrow).
+      await client.query('SELECT pg_advisory_xact_lock(727272)');
+      const result = await this.txContext.run(client, fn);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* ligação perdida */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async ping() {
+    await this.executor().query('SELECT 1');
+    return true;
+  }
+
+  async close() { await this.pool.end(); }
+}
+
+/** DATABASE_URL definido -> Postgres persistente; senão SQLite local. */
+function createDatabase(config) {
+  if (config.databaseUrl) return new PostgresDb(config.databaseUrl);
+  return new SqliteDb(config.databasePath);
+}
+
+module.exports = {
+  createDatabase,
+  SqliteDb,
+  PostgresDb,
+  translateSqlForPostgres,
+  parseDatabaseUrl,
+  redactSecrets,
+  SCHEMA,
+  PG_SCHEMA,
+};

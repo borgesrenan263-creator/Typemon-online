@@ -1,0 +1,21 @@
+# Segredos e dados locais — nunca commitar
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example
+
+# Bancos SQLite locais (produção usa Postgres via DATABASE_URL)
+*.db
+*.db-shm
+*.db-wal
+server/data/
+
+# Dependências (instaladas no build: npm ci)
+node_modules/
+server/node_modules/
+
+# Logs e temporários
+*.log
+.DS_Store
